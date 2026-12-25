@@ -1,0 +1,7 @@
+README.md
+Design.png
+Dockerfile
+docker-compose.yml
+.dockerignore
+data/
+_debug*

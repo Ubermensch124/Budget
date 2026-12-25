@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Wishlist — финансы и вишлист</title>
+<link rel="stylesheet" href="css/style.css?v=31">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <nav class="tab tab-left">
+    <a href="#income" id="navIncome" class="tab-link">Финансы</a>
+  </nav>
+  <a href="#finance" class="brand" id="brandLink" title="На главный экран">Wishlist</a>
+  <nav class="tab tab-right">
+    <a href="#assets" id="navAssets" class="tab-link">Ассеты</a>
+  </nav>
+</header>
+
+<main>
+  <!-- ================= FINANCE VIEW ================= -->
+  <section id="view-finance" class="view">
+    <div class="cards-row">
+      <div class="card card-start">
+        <div class="card-title">Капитал на начало года</div>
+        <div class="card-value big"><span id="capitalStartValue">—</span></div>
+        <div class="rate-line">
+          <label for="capitalBaseInput">Базовый капитал (<span id="baseYearLabel">2027</span>):</label>
+          <input type="text" id="capitalBaseInput" class="rate-input wide" inputmode="decimal" autocomplete="off">
+          <span>₽</span>
+        </div>
+        <div class="rate-line">
+          <label for="rateInput">Средняя ставка:</label>
+          <input type="text" id="rateInput" class="rate-input" inputmode="decimal" autocomplete="off">
+          <span>% годовых</span>
+        </div>
+        <div class="card-hint">Год начинается с остатка конца предыдущего года; ставка настраивается отдельно для каждого года</div>
+      </div>
+      <div class="card card-end">
+        <div class="card-title">Капитал на конец года</div>
+        <div class="card-value big" id="capitalEndValue">—</div>
+        <div class="card-hint" id="capitalEndHint"></div>
+      </div>
+    </div>
+
+    <div class="year-row">
+      <button class="year-btn" id="yearPrev" title="Предыдущий год">‹</button>
+      <h2 class="year-label" id="yearLabel">2026</h2>
+      <button class="year-btn" id="yearNext" title="Следующий год">›</button>
+      <button class="year-today" id="yearToday">Текущий год</button>
+    </div>
+
+    <div class="finance-layout">
+      <div class="table-wrap">
+        <table class="ledger" id="ledgerTable">
+          <thead>
+            <tr>
+              <th class="col-profit">Профит</th>
+              <th class="col-photo-in">Фото дохода</th>
+              <th class="col-month">Месяц</th>
+              <th class="col-costs">Траты</th>
+              <th class="col-photos">Фото покупок</th>
+              <th class="col-net">Остаток месяца</th>
+              <th class="col-balance">Остаток</th>
+            </tr>
+          </thead>
+          <tbody id="ledgerBody"></tbody>
+        </table>
+        <div class="year-summary" id="yearSummary"></div>
+      </div>
+
+      <aside class="assets-rail" id="assetsRail">
+        <div class="rail-title">Ассеты</div>
+        <div class="rail-hint">Перетащите фото покупки<br>на месяц в таблице</div>
+        <div class="rail-list" id="railOutList"></div>
+        <a class="rail-upload-link" href="#assets">+ Загрузить ассеты</a>
+        <hr class="rail-divider">
+        <div class="rail-title">Финансы</div>
+        <div class="rail-hint">Фото доходов — перетащите<br>на месяц в таблице</div>
+        <div class="rail-list" id="railInList"></div>
+        <a class="rail-upload-link" href="#income">+ Загрузить доходы</a>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ================= INCOME VIEW (Финансы) ================= -->
+  <section id="view-income" class="view hidden">
+    <div class="assets-page-head">
+      <h2>Финансы</h2>
+      <p class="muted">Фотографии доходов — зарплата, переводы, бонусы. Их можно перетаскивать в столбец «Профит» на главной странице.</p>
+    </div>
+
+    <div class="upload-zone" id="uploadZoneIn">
+      <input type="file" id="fileInputIn" accept="image/*" multiple hidden>
+      <div class="upload-inner">
+        <div class="upload-icon">💰</div>
+        <div>Нажмите или перетащите фотографии доходов сюда</div>
+        <div class="muted small">JPG, PNG, WEBP — после загрузки укажите название и сумму</div>
+      </div>
+    </div>
+
+    <div class="pending-block hidden" id="pendingBlockIn">
+      <div class="block-title">Новые загруженные файлы</div>
+      <div class="pending-grid" id="pendingGridIn"></div>
+      <button class="btn btn-primary" id="savePendingBtnIn">Сохранить все</button>
+    </div>
+
+    <div class="saved-block">
+      <div class="block-title">Эмодзи-метки <span class="muted" id="emojiCountIn"></span></div>
+      <div class="block-hint">Выберите эмодзи и сумму — карточку можно перетаскивать в столбец «Профит»</div>
+      <div class="emoji-grid-cards" id="emojiGridIn"></div>
+      <button class="btn" id="addEmojiBtnIn">＋ Добавить эмодзи-метку</button>
+    </div>
+
+    <div class="saved-block">
+      <div class="block-title">Мои доходы <span class="muted" id="assetsCountIn"></span></div>
+      <div class="assets-grid" id="assetsGridIn"></div>
+      <div class="empty-state hidden" id="assetsEmptyIn">
+        Пока пусто. Загрузите скриншоты зарплаты и переводов выше.
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= ASSETS VIEW ================= -->
+  <section id="view-assets" class="view hidden">
+    <div class="assets-page-head">
+      <h2>Ассеты</h2>
+      <p class="muted">Фотографии предметов для вишлиста с указанием стоимости. Их можно перетаскивать в таблицу на странице «Финансы».</p>
+    </div>
+
+    <div class="upload-zone" id="uploadZone">
+      <input type="file" id="fileInput" accept="image/*" multiple hidden>
+      <div class="upload-inner">
+        <div class="upload-icon">📷</div>
+        <div>Нажмите или перетащите фотографии сюда</div>
+        <div class="muted small">JPG, PNG, WEBP — после загрузки укажите название и стоимость</div>
+      </div>
+    </div>
+
+    <div class="pending-block hidden" id="pendingBlock">
+      <div class="block-title">Новые загруженные файлы</div>
+      <div class="pending-grid" id="pendingGrid"></div>
+      <button class="btn btn-primary" id="savePendingBtn">Сохранить все ассеты</button>
+    </div>
+
+    <div class="saved-block">
+      <div class="block-title">Эмодзи-метки <span class="muted" id="emojiCount"></span></div>
+      <div class="block-hint">Выберите эмодзи и сумму — карточку можно перетаскивать в столбец «Траты»</div>
+      <div class="emoji-grid-cards" id="emojiGrid"></div>
+      <button class="btn" id="addEmojiBtn">＋ Добавить эмодзи-метку</button>
+    </div>
+
+    <div class="saved-block">
+      <div class="block-title">Мои ассеты <span class="muted" id="assetsCount"></span><span id="assetsTotal"></span></div>
+      <div class="assets-grid" id="assetsGrid"></div>
+      <div class="empty-state hidden" id="assetsEmpty">
+        Пока пусто. Загрузите первые фотографии выше — или они появятся автоматически из папки <code>Assets</code>.
+      </div>
+    </div>
+  </section>
+
+  <footer class="data-footer">
+    <span class="muted small">Данные хранятся на сервере в томе контейнера (db.json) и переживают обновления образа и перезапуски.</span>
+    <button class="btn" id="exportBtn" title="Скачать JSON-копию всех данных">💾 Скачать резервную копию</button>
+    <button class="btn" id="saveCopyBtn" title="Выбрать папку на компьютере и сохранить туда копию db.json">📁 Сохранить копию в папку…</button>
+    <button class="btn" id="importBtn" title="Загрузить ранее скачанную копию">📂 Восстановить из копии</button>
+    <input type="file" id="importFile" accept=".json,application/json" hidden>
+  </footer>
+</main>
+
+<!-- modal / popover containers -->
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-root"></div>
+
+<script src="js/app.js?v=31"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# локальные данные и отладка (те же правила, что в .dockerignore)
+data/
+_debug*
+__pycache__/
+*.pyc

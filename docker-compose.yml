@@ -1,0 +1,17 @@
+services:
+  budget:
+    image: ubermensch124/budget:latest
+    build: .
+    container_name: budget
+    ports:
+      - "8000:8000"
+    volumes:
+      # папка с фото покупок: добавленные на хосте файлы переживают
+      # обновление образа и перезапуски контейнера
+      - ./Assets:/app/Assets
+      # база данных (db.json) в именованном томе: не теряется при обновлениях образа
+      - budget-data:/data
+    restart: unless-stopped
+
+volumes:
+  budget-data:

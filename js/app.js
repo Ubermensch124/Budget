@@ -1,0 +1,1362 @@
+/* =========================================================
+   Wishlist — финансы + вишлист
+   Два вида фото-ассетов:
+     kind 'income'  — доходы (зарплата и пр.), страница «Финансы»
+     kind 'expense' — покупки, страница «Ассеты»
+   Состояние таблицы и капитал — localStorage, фото — IndexedDB.
+   ========================================================= */
+'use strict';
+
+/* ---------------- утилиты ---------------- */
+const $  = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const MONTHS = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+const EMOJIS_EXPENSE = ['🛒','🍕','☕','🍷','🎬','🎁','✈️','🚕','⛽','👗','💄','📱','💊','🏠','🎮','📚','💍','🧳','🛋️','🎧'];
+const EMOJIS_INCOME  = ['💰','💵','💼','📈','🏦','💳','🪙','🧾','💎','🎯'];
+const MIN_YEAR = 2027;
+
+const fmtMoney = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n)) + ' ₽';
+const fmtPlain = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n));
+
+function parseNum(str) {
+  if (typeof str !== 'string') return 0;
+  const cleaned = str.replace(/[\s\u00A0\u2009]/g, '').replace(',', '.');
+  const v = parseFloat(cleaned);
+  return isNaN(v) ? 0 : v;
+}
+
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  $('#toastRoot').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 2600);
+  setTimeout(() => el.remove(), 3000);
+}
+
+function debounce(fn, ms) {
+  let t;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
+
+/* живое валютное форматирование при вводе: 15000 -> "15 000" */
+function liveMoneyFormat(el) {
+  const raw = el.value.replace(/[^\d.,]/g, '').replace(/,/g, '.');
+  const dot = raw.indexOf('.');
+  let intPart = dot >= 0 ? raw.slice(0, dot) : raw;
+  const decRaw = dot >= 0 ? raw.slice(dot + 1).replace(/\D/g, '') : null;
+  intPart = intPart.replace(/^0+(?=\d)/, '');
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
+  const out = decRaw !== null ? grouped + '.' + decRaw : grouped;
+  if (el.value !== out) {
+    el.value = out;
+    el.setSelectionRange(out.length, out.length);
+  }
+  return out;
+}
+
+/* ---------------- состояние приложения ---------------- */
+const LS_STATE = 'wl.state.v3';
+const LS_SKIPPED = 'wl.skipped.v1';
+
+function defaultState() {
+  return {
+    year: Math.max(MIN_YEAR, new Date().getFullYear()),
+    capitalStart: 245896,
+    ratePercent: 12,
+    years: {}, // { "2027": [ {incManual, inItems, expManual, expAssets}, x12 ] }
+  };
+}
+
+let state = defaultState();
+
+/* Основное хранилище — серверная база в томе контейнера (API в serve.py, файл db.json).
+   localStorage остаётся зеркальной копией; при первом запуске старые браузерные
+   данные мигрируют на сервер. */
+const API_DB = 'api/db', API_STATE = 'api/state', API_ASSETS = 'api/assets';
+let serverOnline = true;
+
+async function apiPut(url, obj) {
+  try {
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(obj),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    serverOnline = true;
+  } catch (e) {
+    serverOnline = false;
+    console.warn('не удалось сохранить на сервере', e);
+  }
+}
+
+const scheduleDbSave = debounce(() => { apiPut(API_STATE, { state, skipped: getSkipped() }); }, 200);
+const scheduleAssetsSave = debounce(() => { apiPut(API_ASSETS, { assets: ASSETS }); }, 200);
+
+function saveState() {
+  try { localStorage.setItem(LS_STATE, JSON.stringify(state)); }
+  catch (e) { console.warn('localStorage mirror failed', e); }
+  scheduleDbSave();
+}
+
+/* Загрузка: сначала серверная база; если она пуста — миграция из старого браузерного хранилища */
+async function loadPersisted() {
+  try {
+    const res = await fetch(API_DB, { cache: 'no-store' });
+    if (res.ok) {
+      const db = await res.json();
+      if (db && (db.state || (Array.isArray(db.assets) && db.assets.length))) {
+        if (db.state) state = Object.assign(defaultState(), db.state);
+        ASSETS = Array.isArray(db.assets) ? db.assets : [];
+        ASSETS.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+        if (Array.isArray(db.skipped) && db.skipped.length) {
+          localStorage.setItem(LS_SKIPPED, JSON.stringify(db.skipped));
+        }
+        Object.keys(state.years).forEach(y => (state.years[y] || []).forEach(normalizeMonth));
+        return;
+      }
+    }
+  } catch (e) { console.warn('серверная база недоступна, беру локальную', e); }
+
+  /* запасной путь: старое браузерное хранилище */
+  try {
+    const raw = localStorage.getItem(LS_STATE);
+    if (raw) state = Object.assign(defaultState(), JSON.parse(raw));
+  } catch (e) { console.warn('state load fail', e); }
+  try {
+    ASSETS = await idbGetAll();
+    ASSETS.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  } catch (e) { ASSETS = []; }
+  Object.keys(state.years).forEach(y => (state.years[y] || []).forEach(normalizeMonth));
+  /* одно разовое сохранение браузерных данных на сервер */
+  await apiPut(API_DB, { state, skipped: getSkipped(), assets: ASSETS });
+}
+
+function getSkipped() {
+  try { return JSON.parse(localStorage.getItem(LS_SKIPPED) || '[]'); } catch { return []; }
+}
+function addSkipped(sourceName) {
+  const s = getSkipped();
+  if (!s.includes(sourceName)) { s.push(sourceName); localStorage.setItem(LS_SKIPPED, JSON.stringify(s)); scheduleDbSave(); }
+}
+
+/* миграция старого формата месяца (profit/manual/items → новые поля) */
+function normalizeMonth(m) {
+  m = m || {};
+  if (!Array.isArray(m.incManual)) m.incManual = [];
+  if (!Array.isArray(m.inItems)) m.inItems = [];
+  if (!Array.isArray(m.expManual)) m.expManual = Array.isArray(m.manual) ? m.manual : [];
+  if (!Array.isArray(m.expAssets)) m.expAssets = Array.isArray(m.items) ? m.items : [];
+  if (m.profit > 0 && !m.incManual.length) m.incManual.push({ amount: m.profit, emoji: '💼' });
+  delete m.profit; delete m.manual; delete m.items;
+  return m;
+}
+
+function getYearState(year) {
+  if (!state.years[year]) {
+    state.years[year] = Array.from({ length: 12 }, () => normalizeMonth({}));
+  }
+  state.years[year].forEach(normalizeMonth);
+  return state.years[year];
+}
+
+/* ---------------- IndexedDB: только чтение — для первичной миграции старых данных ---------------- */
+const DB_NAME = 'wishlist-db';
+const DB_VERSION = 2;
+const STORE = 'assets';
+const STORE_CFG = 'config';
+let _dbPromise = null;
+
+function openDB() {
+  if (_dbPromise) return _dbPromise;
+  _dbPromise = new Promise((resolve, reject) => {
+    const rq = indexedDB.open(DB_NAME, DB_VERSION);
+    rq.onupgradeneeded = e => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(STORE_CFG)) db.createObjectStore(STORE_CFG, { keyPath: 'key' });
+    };
+    rq.onsuccess = e => resolve(e.target.result);
+    rq.onerror = e => reject(e.target.error);
+  });
+  return _dbPromise;
+}
+
+async function idbGetAll() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const rq = db.transaction(STORE, 'readonly').objectStore(STORE).getAll();
+    rq.onsuccess = () => resolve(rq.result || []);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+
+let ASSETS = [];
+const assetById = id => ASSETS.find(a => a.id === id);
+const matchKind = (a, kind) => kind === 'income' ? a.kind === 'income' : a.kind !== 'income';
+/* боковые панели: фото + эмодзи-метки */
+const railAssetsOfKind = kind => ASSETS.filter(a => matchKind(a, kind));
+/* страницы загрузки: только фотографии, без эмодзи-меток */
+const photoAssetsOfKind = kind => ASSETS.filter(a => matchKind(a, kind) && !a.isEmoji);
+
+/* ---------------- посев из папки /Assets/ ---------------- */
+async function seedFromFolder() {
+  let html;
+  try {
+    const res = await fetch('Assets/', { cache: 'no-store' });
+    if (!res.ok) return;
+    html = await res.text();
+  } catch { return; }
+
+  const imgRe = /href="([^"]+\.(?:jpe?g|png|webp|gif|avif|svg))"/gi;
+  const known = new Set(ASSETS.map(a => a.sourceName).filter(Boolean));
+  const skipped = new Set(getSkipped());
+  let added = 0;
+
+  for (const m of html.matchAll(imgRe)) {
+    const fileName = decodeURIComponent(m[1]);
+    if (known.has(fileName) || skipped.has(fileName)) continue;
+    const name = fileName.replace(/\.[^.]+$/, '');
+    const asset = {
+      id: uid(),
+      kind: 'expense',
+      name,
+      price: null,
+      src: 'Assets/' + encodeURIComponent(fileName),
+      sourceName: fileName,
+      addedAt: Date.now(),
+    };
+    ASSETS.push(asset);
+    added++;
+  }
+  if (added > 0) {
+    toast(`Из папки Assets добавлено фото: ${added}. Укажите им стоимость на странице «Ассеты».`, 'ok');
+    ASSETS.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    scheduleAssetsSave();
+  }
+}
+
+/* ---------------- расчёты ---------------- */
+/* актуальная цена записи: живая из базы ассета, иначе снимок на момент добавления */
+function itemPrice(it) {
+  const a = it.assetId ? assetById(it.assetId) : null;
+  if (a && a.price != null) return a.price;
+  return it.price || 0;
+}
+
+/* сумма ручного чипа: если он привязан к эмодзи-метке — берём её текущую цену */
+function entryAmount(c) {
+  const a = c.assetId ? assetById(c.assetId) : null;
+  if (a && a.price != null) return a.price;
+  return c.amount || 0;
+}
+
+const sumEntries = arr => arr.reduce((s, c) => s + entryAmount(c), 0);
+
+function monthIncome(m)  { return sumEntries(m.incManual) + m.inItems.reduce((s, it) => s + itemPrice(it), 0); }
+function monthExpenses(m){ return sumEntries(m.expManual) + m.expAssets.reduce((s, it) => s + itemPrice(it), 0); }
+
+/* цепочка капитала: год начинается с остатка конца предыдущего */
+function ensureYearSettings(year) {
+  if (!state.yearSettings) state.yearSettings = {};
+  const key = String(year);
+  if (!state.yearSettings[key]) state.yearSettings[key] = {};
+  return state.yearSettings[key];
+}
+
+/* ставка конкретного года; новый год наследует ставку предыдущего */
+function yearRate(year) {
+  const s = state.yearSettings && state.yearSettings[String(year)];
+  if (s && s.rate != null) return s.rate;
+  return year <= MIN_YEAR ? (state.ratePercent || 0) : yearRate(year - 1);
+}
+
+const chainFactorFor = year => yearRate(year) / 100 / 12;
+
+function capitalAtStartOfYear(year) {
+  let cap = state.capitalStart || 0;
+  for (let yr = MIN_YEAR; yr < year; yr++) {
+    const f = chainFactorFor(yr);
+    for (const m of getYearState(yr)) {
+      cap += cap * f + monthIncome(m) - monthExpenses(m);
+    }
+  }
+  return cap;
+}
+
+/* при входе в год фиксируем в базе его стартовый остаток (= конец предыдущего) */
+function stampCurrentYear() {
+  const s = ensureYearSettings(state.year);
+  s.base = capitalAtStartOfYear(state.year);
+  if (s.rate == null) s.rate = yearRate(state.year);
+  saveState();
+}
+
+function computeYear(year) {
+  const months = getYearState(year);
+  const factor = chainFactorFor(year);
+  let cap = capitalAtStartOfYear(year);
+  return months.map(month => {
+    const interest = cap * factor;
+    const income = monthIncome(month);
+    const expenses = monthExpenses(month);
+    const net = income - expenses;                 // остаток месяца (доход − траты)
+    const end = cap + interest + net;              // итоговый капитал месяца
+    const row = { capBefore: cap, interest, income, expenses, net, end };
+    cap = end;
+    return row;
+  });
+}
+
+/* ---------------- модальные окна и просмотры ---------------- */
+function closeModal() { const ov = $('.modal-overlay'); if (ov) ov.remove(); }
+
+function openPriceModal(asset) {
+  return new Promise(resolve => {
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay';
+    ov.innerHTML = `
+      <div class="modal-box">
+        <h3>Стоимость</h3>
+        <p>Укажите цену «${esc(asset.name)}» — она сохранится в карточке.</p>
+        ${asset.src ? `<img class="modal-preview" src="${esc(asset.src)}" alt="">` : ''}
+        <input type="text" id="priceModalInput" inputmode="decimal" placeholder="Сумма, ₽" autocomplete="off">
+        <div class="modal-actions">
+          <button class="btn" id="priceModalCancel">Отмена</button>
+          <button class="btn btn-primary" id="priceModalOk">Сохранить</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+    const input = $('#priceModalInput', ov);
+    input.addEventListener('input', () => liveMoneyFormat(input));
+    input.focus();
+
+    const done = val => { closeModal(); resolve(val); };
+    $('#priceModalCancel', ov).onclick = () => done(null);
+    const submit = () => {
+      const v = parseNum(input.value);
+      if (input.value.trim() === '' || v <= 0) { input.style.borderColor = 'var(--red)'; return; }
+      done(v);
+    };
+    $('#priceModalOk', ov).onclick = submit;
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+    ov.addEventListener('mousedown', e => { if (e.target === ov) done(null); });
+  });
+}
+
+/* увеличение фото по клику */
+function closeLightbox() { const el = $('.lightbox-overlay'); if (el) el.remove(); }
+function openLightbox(src) {
+  closeLightbox();
+  const ov = document.createElement('div');
+  ov.className = 'modal-overlay lightbox-overlay';
+  ov.innerHTML = `<img src="${esc(src)}" alt="">`;
+  ov.addEventListener('click', closeLightbox);
+  document.body.appendChild(ov);
+}
+
+/* ---------------- эмодзи-метки ---------------- */
+const ALL_EMOJIS = [...new Set([...EMOJIS_INCOME, ...EMOJIS_EXPENSE])];
+
+function openEmojiPicker(current, onPick) {
+  const ov = document.createElement('div');
+  ov.className = 'modal-overlay';
+  ov.innerHTML = `
+    <div class="modal-box">
+      <h3>Выберите эмодзи</h3>
+      <div class="picker-grid">${ALL_EMOJIS.map(e => `<button type="button" data-em="${e}" class="${e === current ? 'picked' : ''}">${e}</button>`).join('')}</div>
+    </div>`;
+  document.body.appendChild(ov);
+  const onKey = e => { if (e.key === 'Escape') close(); };
+  const close = () => { ov.remove(); document.removeEventListener('keydown', onKey); };
+  document.addEventListener('keydown', onKey);
+  ov.addEventListener('mousedown', e => { if (e.target === ov) close(); });
+  $$('.picker-grid button', ov).forEach(b => b.onclick = () => { onPick(b.dataset.em); close(); });
+}
+
+/* ---------------- просмотр всех трат месяца ---------------- */
+function openMonthCostsModal(monthIdx) {
+  const year = state.year;
+  const month = getYearState(year)[monthIdx];
+  const items = month.expAssets || [];
+  const manual = month.expManual || [];
+
+  const photosHtml = items.length
+    ? `<div class="costs-photos">${items.map((it, i2) => {
+        const a = assetById(it.assetId);
+        const src = a ? a.src : '';
+        return `<div class="cost-photo" data-src="${esc(src)}" title="${esc(it.name)} · клик — увеличить">
+          ${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : '<div class="cost-photo-noimg">🖼️</div>'}
+          <div class="cost-photo-meta"><b>${esc(it.name || 'без названия')}</b><span>${fmtMoney(itemPrice(it))}</span></div>
+        </div>`;
+      }).join('')}</div>`
+    : '<div class="muted small" style="margin:10px 0">Фото покупок за этот месяц нет — перетащите их из боковой панели «Ассеты».</div>';
+
+  const manualHtml = manual.length
+    ? `<div class="costs-manual-label muted small">Ручные траты:</div>
+       <div class="costs-manual">${manual.map(m => `<span class="chip">${m.emoji} ${fmtMoney(entryAmount(m))}</span>`).join('')}</div>`
+    : '';
+
+  const ov = document.createElement('div');
+  ov.className = 'modal-overlay';
+  ov.innerHTML = `
+    <div class="modal-box costs-modal">
+      <h3>Траты · ${MONTHS[monthIdx]} ${year}</h3>
+      <p>Все покупки месяца в полном размере. Клик по фото — открыть на весь экран.</p>
+      ${photosHtml}
+      ${manualHtml}
+      <div class="modal-actions costs-foot">
+        <span class="costs-total">Итого за месяц: ${fmtMoney(monthExpenses(month))}</span>
+        <button class="btn btn-primary" id="costsClose">Закрыть</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+
+  $('#costsClose', ov).onclick = closeModal;
+  $$('.cost-photo', ov).forEach(el => {
+    el.addEventListener('click', () => { if (el.dataset.src) openLightbox(el.dataset.src); });
+  });
+  ov.addEventListener('mousedown', e => { if (e.target === ov) closeModal(); });
+}
+
+/* ---------------- попап ручной суммы (трата / доход) ---------------- */
+let openPop = null;
+
+function closeExpPop() {
+  if (openPop) { openPop.remove(); openPop = null; document.removeEventListener('mousedown', onOutside, true); }
+}
+function onOutside(e) {
+  if (openPop && !openPop.contains(e.target) && !e.target.closest('.add-cost-btn')) closeExpPop();
+}
+
+function openExpPop(anchorCell, onSave, opts = {}) {
+  closeExpPop();
+  const emojis = opts.emojis || EMOJIS_EXPENSE;
+  const defEmoji = opts.defaultEmoji || emojis[0];
+  const pop = document.createElement('div');
+  pop.className = 'exp-pop';
+  pop.innerHTML = `
+    <input type="text" id="popAmount" inputmode="decimal" placeholder="${esc(opts.placeholder || 'Сумма, ₽')}" autocomplete="off">
+    <div class="emoji-grid">${emojis.map(em => `<button type="button" data-em="${em}" class="${em === defEmoji ? 'picked' : ''}">${em}</button>`).join('')}</div>
+    <div class="exp-pop-actions">
+      <button class="btn" id="popCancel">Отмена</button>
+      <button class="btn btn-primary" id="popSave">Добавить</button>
+    </div>`;
+  document.body.appendChild(pop);
+  openPop = pop;
+
+  const r = anchorCell.getBoundingClientRect();
+  const W = 250, H = pop.offsetHeight || 190;
+  let left = Math.min(r.left, window.innerWidth - W - 12);
+  let top = r.bottom + 6;
+  if (top + H > window.innerHeight - 8) top = Math.max(8, r.top - H - 6);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+
+  let emoji = defEmoji;
+  $$('.emoji-grid button', pop).forEach(b => {
+    b.onclick = () => {
+      emoji = b.dataset.em;
+      $$('.emoji-grid button', pop).forEach(x => x.classList.toggle('picked', x === b));
+    };
+  });
+  const amountInput = $('#popAmount', pop);
+  amountInput.focus();
+  $('#popCancel', pop).onclick = closeExpPop;
+  const save = () => {
+    const v = parseNum(amountInput.value);
+    if (amountInput.value.trim() === '' || v <= 0) { amountInput.style.borderColor = 'var(--red)'; amountInput.focus(); return; }
+    onSave(v, emoji);
+    closeExpPop();
+  };
+  $('#popSave', pop).onclick = save;
+  amountInput.addEventListener('keydown', e => { if (e.key === 'Enter') save(); if (e.key === 'Escape') closeExpPop(); });
+  setTimeout(() => document.addEventListener('mousedown', onOutside, true), 0);
+}
+
+/* сколько раз запись уже использована в месяцах (любой год) */
+function usageCount(assetId) {
+  let n = 0;
+  for (const yk of Object.keys(state.years)) {
+    for (const m of state.years[yk] || []) {
+      n += (m.inItems   || []).filter(i => i.assetId === assetId).length;
+      n += (m.expAssets || []).filter(i => i.assetId === assetId).length;
+      n += (m.incManual || []).filter(i => i.assetId === assetId).length;
+      n += (m.expManual || []).filter(i => i.assetId === assetId).length;
+    }
+  }
+  return n;
+}
+
+/* назначение ассета месяцу: эмодзи-метка → чип, фото → запись с ценой */
+async function assignAssetToMonth(monthIdx, assetId) {
+  const asset = assetById(assetId);
+  if (!asset) { toast('Ассет не найден', 'err'); return; }
+
+  let price = asset.price;
+  if (price == null) {
+    const label = asset.isEmoji ? (asset.name || `эмодзи-метка ${asset.emoji}`) : asset.name;
+    const entered = await openPriceModal({ ...asset, name: label });
+    if (entered == null) return;
+    price = entered;
+    asset.price = price;
+    scheduleAssetsSave();
+  }
+
+  const month = getYearState(state.year)[monthIdx];
+
+  if (asset.isEmoji) {
+    const target = asset.kind === 'income' ? month.incManual : month.expManual;
+    target.push({ amount: price, emoji: asset.emoji || '•', assetId: asset.id });
+    saveState();
+    buildLedger();
+    renderRails();
+    toast(`${MONTHS[monthIdx]}: ${asset.emoji} ${fmtMoney(price)}`, 'ok');
+    return;
+  }
+
+  const isIncome = asset.kind === 'income';
+  if (isIncome) month.inItems.push({ assetId: asset.id, name: asset.name, price });
+  else month.expAssets.push({ assetId: asset.id, name: asset.name, price });
+
+  saveState();
+  buildLedger();
+  renderRails();
+  toast(`${isIncome ? 'Доход' : 'Покупка'} «${asset.name}» → ${MONTHS[monthIdx]} (${fmtMoney(price)})`, 'ok');
+}
+
+/* ---------------- отрисовка: боковые панели ---------------- */
+function buildRailCard(a, listEl) {
+  const card = document.createElement('div');
+  card.className = 'rail-card';
+  card.dataset.id = a.id;
+  card.draggable = true;
+  card.title = a.isEmoji
+    ? 'Перетащите на месяц в таблице'
+    : 'Перетащите на месяц в таблице · клик — увеличить фото';
+  card.innerHTML = `
+    ${a.isEmoji
+      ? `<div class="rail-emoji">${esc(a.emoji || '❓')}</div>`
+      : `<img src="${esc(a.src)}" alt="${esc(a.name)}" loading="lazy" draggable="false">`}
+    <div class="rail-meta">
+      <div class="rail-name">${esc(a.name || (a.isEmoji ? 'эмодзи-метка' : ''))}</div>
+      <div class="rail-price">${a.price != null ? fmtMoney(a.price) : '<i>цена не указана</i>'}</div>
+    </div>`;
+  const used = usageCount(a.id);
+  if (used > 0) {
+    const badge = document.createElement('span');
+    badge.className = 'rail-used';
+    badge.textContent = used > 1 ? `✓ ${used}` : '✓';
+    badge.title = 'Уже добавлено в таблицу';
+    card.appendChild(badge);
+  }
+  card.addEventListener('dragstart', e => {
+    e.dataTransfer.setData('text/plain', JSON.stringify({ t: 'asset', id: a.id }));
+    e.dataTransfer.effectAllowed = 'copy';
+  });
+  if (!a.isEmoji) card.addEventListener('click', () => openLightbox(a.src));
+  listEl.appendChild(card);
+}
+
+function renderRails() {
+  [['#railInList', 'income'], ['#railOutList', 'expense']].forEach(([sel, kind]) => {
+    const list = $(sel);
+    if (!list) return;
+    const items = railAssetsOfKind(kind)
+      .slice()
+      /* неиспользованные — первыми; внутри группы порядок по дате добавления (новые сверху) */
+      .sort((x, y) => usageCount(x.id) - usageCount(y.id));
+    if (!items.length) {
+      list.innerHTML = `<div class="rail-empty">Нет фото.<br>Добавьте их на странице «${kind === 'income' ? 'Финансы' : 'Ассеты'}».</div>`;
+      return;
+    }
+    list.innerHTML = '';
+    items.forEach(a => buildRailCard(a, list));
+  });
+}
+
+/* ---------------- отрисовка: таблица ledger ---------------- */
+let rowRefs = [];
+
+function chipsHtml(arr) {
+  return arr.map((c, idx) => {
+    const em = c.emoji || '•';
+    return `<span class="chip" data-idx="${idx}">${em} ${fmtMoney(entryAmount(c))}<button class="chip-x" title="Удалить">✕</button></span>`;
+  }).join('');
+}
+
+function thumbsHtml(month, arrKey) {
+  const arr = month[arrKey];
+  if (!arr.length) return '<span class="no-photos" title="Перетащите фото сюда">·</span>';
+  return arr.map((it, idx) => {
+    const a = assetById(it.assetId);
+    const p = itemPrice(it);
+    const priceTag = p > 0 ? fmtMoney(p) : '?';
+    return `<span class="thumb" draggable="true" data-idx="${idx}" title="${esc(it.name)} — ${esc(priceTag)} · клик — увеличить, перетащите — перенести в другой месяц">
+      ${a ? `<img src="${esc(a.src)}" alt="" loading="lazy">` : '<span class="thumb-noimg">🖼️</span>'}
+      <span class="thumb-price">${esc(priceTag)}</span>
+      <button class="thumb-x" title="Убрать">✕</button></span>`;
+  }).join('');
+}
+
+function attachCommonHandlers(tr, month) {
+  /* удаление чипов и зум фото — общий обработчик на контейнеры */
+  tr.addEventListener('dragover', e => {
+    if (e.dataTransfer.types.includes('text/plain')) { e.preventDefault(); tr.classList.add('drop-hover'); }
+  });
+  tr.addEventListener('dragleave', e => { if (!tr.contains(e.relatedTarget)) tr.classList.remove('drop-hover'); });
+  tr.addEventListener('drop', async e => {
+    e.preventDefault();
+    tr.classList.remove('drop-hover');
+    let payload;
+    try { payload = JSON.parse(e.dataTransfer.getData('text/plain')); } catch { return; }
+    if (!payload) return;
+
+    /* перенос уже размещённого фото в другой месяц */
+    if (payload.t === 'moveThumb') {
+      const months = getYearState(state.year);
+      const src = months[payload.from];
+      const dst = months[+tr.dataset.month];
+      if (!src || !dst || payload.from === +tr.dataset.month) return;
+      const item = (src[payload.arrKey] || [])[payload.idx];
+      if (!item) return;
+      src[payload.arrKey].splice(payload.idx, 1);
+      dst[payload.arrKey].push(item);
+      saveState();
+      buildLedger();
+      toast(`Перенесено: ${MONTHS[payload.from]} → ${MONTHS[+tr.dataset.month]}`, 'ok');
+      return;
+    }
+
+    if (payload.t !== 'asset') return;
+    await assignAssetToMonth(+tr.dataset.month, payload.id);
+  });
+
+  /* чипы: доход / трата */
+  const wireChips = (container, arrKey) => {
+    container.addEventListener('click', e => {
+      const x = e.target.closest('.chip-x');
+      if (!x) return;
+      const idx = +x.closest('.chip').dataset.idx;
+      month[arrKey].splice(idx, 1);
+      saveState();
+      buildLedger();
+    });
+  };
+  wireChips($('.inc-chips', tr), 'incManual');
+  wireChips($('.exp-chips', tr), 'expManual');
+
+  /* фото: доход / покупка (удаление, зум, перенос между месяцами) */
+  const wireThumbs = (container, arrKey) => {
+    container.addEventListener('click', e => {
+      const x = e.target.closest('.thumb-x');
+      if (x) {
+        const idx = +x.closest('.thumb').dataset.idx;
+        month[arrKey].splice(idx, 1);
+        saveState();
+        buildLedger();
+        return;
+      }
+      const th = e.target.closest('.thumb');
+      if (th) {
+        const it = month[arrKey][+th.dataset.idx];
+        const a = it && assetById(it.assetId);
+        if (a) openLightbox(a.src);
+      }
+    });
+    container.addEventListener('dragstart', e => {
+      const th = e.target.closest('.thumb');
+      if (!th) return;
+      e.dataTransfer.setData('text/plain', JSON.stringify({
+        t: 'moveThumb', arrKey, from: +tr.dataset.month, idx: +th.dataset.idx,
+      }));
+      e.dataTransfer.effectAllowed = 'move';
+    });
+  };
+  wireThumbs($('.photo-in', tr), 'inItems');
+  wireThumbs($('.photo-out', tr), 'expAssets');
+}
+
+function buildLedger() {
+  const year = state.year;
+  const months = getYearState(year);
+  const rows = computeYear(year);
+  const now = new Date();
+  const tbody = $('#ledgerBody');
+  tbody.innerHTML = '';
+  rowRefs = [];
+
+  months.forEach((month, i) => {
+    const tr = document.createElement('tr');
+    if (year === now.getFullYear() && i === now.getMonth()) tr.classList.add('current-month');
+    tr.dataset.month = i;
+
+    /* --- Профит (ручные доходы) --- */
+    const tdInc = document.createElement('td');
+    tdInc.className = 'col-profit';
+    tdInc.innerHTML = `
+      <div><span class="inc-total"></span></div>
+      <div class="cost-chips inc-chips"></div>
+      <button class="add-cost-btn">＋ добавить доход</button>`;
+    $('.add-cost-btn', tdInc).addEventListener('click', e => {
+      e.stopPropagation();
+      openExpPop(tdInc, (amount, emoji) => {
+        month.incManual.push({ amount, emoji });
+        saveState();
+        buildLedger();
+        toast(`Доход добавлен: ${MONTHS[i]}`, 'ok');
+      }, { emojis: EMOJIS_INCOME, defaultEmoji: '💰', placeholder: 'Сумма дохода, ₽' });
+    });
+
+    /* --- Фото дохода --- */
+    const tdPhotoIn = document.createElement('td');
+    tdPhotoIn.className = 'col-photo-in';
+    tdPhotoIn.innerHTML = `<div class="photo-thumbs photo-in"></div>`;
+
+    /* --- Месяц --- */
+    const tdMonth = document.createElement('td');
+    tdMonth.innerHTML = `<span class="month-name">${MONTHS[i]}<span class="month-sub">${year}</span></span>`;
+
+    /* --- Траты (ручные) --- */
+    const tdExp = document.createElement('td');
+    tdExp.className = 'col-costs';
+    tdExp.title = 'Клик по свободному месту — все траты месяца в полном размере';
+    tdExp.innerHTML = `
+      <div><span class="exp-total"></span></div>
+      <div class="cost-chips exp-chips"></div>
+      <button class="add-cost-btn">＋ добавить трату</button>`;
+    tdExp.addEventListener('click', e => {
+      if (e.target.closest('button, .chip, input')) return; /* не мешает кнопкам и чипам */
+      openMonthCostsModal(i);
+    });
+    $('.add-cost-btn', tdExp).addEventListener('click', e => {
+      e.stopPropagation();
+      openExpPop(tdExp, (amount, emoji) => {
+        month.expManual.push({ amount, emoji });
+        saveState();
+        buildLedger();
+        toast(`Трата добавлена: ${MONTHS[i]}`, 'ok');
+      }, { placeholder: 'Сумма траты, ₽' });
+    });
+
+    /* --- Фото покупок --- */
+    const tdPhotoOut = document.createElement('td');
+    tdPhotoOut.className = 'col-photos';
+    tdPhotoOut.title = 'Клик по свободному месту — все траты месяца в полном размере';
+    tdPhotoOut.innerHTML = `<div class="photo-thumbs photo-out"></div>`;
+    tdPhotoOut.addEventListener('click', e => {
+      if (e.target.closest('.thumb, button')) return; /* миниатюры и ✕ работают как раньше */
+      openMonthCostsModal(i);
+    });
+
+    /* --- Остаток месяца (доход − траты) --- */
+    const tdNet = document.createElement('td');
+    tdNet.className = 'col-net';
+    tdNet.innerHTML = `<span class="balance-value net-value"></span>`;
+
+    /* --- Остаток (капитал) --- */
+    const tdBalance = document.createElement('td');
+    tdBalance.className = 'col-balance';
+    tdBalance.innerHTML = `<span class="balance-value bal-value"></span><span class="balance-sub"></span>`;
+
+    tr.append(tdInc, tdPhotoIn, tdMonth, tdExp, tdPhotoOut, tdNet, tdBalance);
+    attachCommonHandlers(tr, month);
+
+    tbody.appendChild(tr);
+    rowRefs.push({
+      tr, month,
+      incTotalEl: $('.inc-total', tdInc),
+      expTotalEl: $('.exp-total', tdExp),
+      incThumbsEl: $('.photo-in', tdPhotoIn),
+      expThumbsEl: $('.photo-out', tdPhotoOut),
+      netEl: $('.net-value', tdNet),
+      balEl: $('.bal-value', tdBalance),
+      balSubEl: $('.balance-sub', tdBalance),
+    });
+  });
+
+  paintRows(rows);
+  paintSummary(rows);
+  paintCapitalCards(rows);
+  renderRails(); /* отметки «уже используется» актуальны после любого изменения таблицы */
+}
+
+function paintRows(rows) {
+  const months = getYearState(state.year);
+  rowRefs.forEach((ref, i) => {
+    const row = rows[i];
+    const month = months[i];
+    const inc = monthIncome(month);
+    const exp = monthExpenses(month);
+
+    ref.incTotalEl.textContent = inc > 0 ? '+' + fmtMoney(inc) : '0 ₽';
+    ref.expTotalEl.textContent = exp > 0 ? '−' + fmtMoney(exp) : '0 ₽';
+
+    ref.tr.querySelectorAll('.inc-chips').forEach(el => { el.innerHTML = chipsHtml(month.incManual); });
+    ref.tr.querySelectorAll('.exp-chips').forEach(el => { el.innerHTML = chipsHtml(month.expManual); });
+    ref.incThumbsEl.innerHTML = thumbsHtml(month, 'inItems');
+    ref.expThumbsEl.innerHTML = thumbsHtml(month, 'expAssets');
+
+    ref.netEl.textContent = fmtMoney(row.net);
+    ref.netEl.className = 'balance-value net-value ' + (row.net < 0 ? 'neg' : 'pos');
+    ref.tr.title = `Доход за месяц: ${fmtMoney(row.income)}\nТраты за месяц: ${fmtMoney(row.expenses)}\nОстаток месяца: ${fmtMoney(row.net)}`;
+
+    ref.balEl.textContent = fmtMoney(row.end);
+    ref.balEl.className = 'balance-value bal-value ' + (row.end < 0 ? 'neg' : 'pos');
+    ref.balSubEl.textContent = row.interest > 0 ? '+ процент ' + fmtMoney(row.interest) : '';
+    ref.tr.title += `\n---\nКапитал на начало месяца: ${fmtMoney(row.capBefore)}\nПроцент (1/12 ставки): +${fmtMoney(row.interest)}\nОстаток на конец месяца: ${fmtMoney(row.end)}`;
+  });
+}
+
+function paintSummary(rows) {
+  const months = getYearState(state.year);
+  const sumIncome = months.reduce((s, m) => s + monthIncome(m), 0);
+  const sumCosts = months.reduce((s, m) => s + monthExpenses(m), 0);
+  const sumInterest = rows.reduce((s, r) => s + r.interest, 0);
+  const startOfYear = capitalAtStartOfYear(state.year);
+  const growth = rows.length ? rows[rows.length - 1].end - startOfYear : 0;
+  $('#yearSummary').innerHTML =
+    `Итого за год: доходы <b>${fmtMoney(sumIncome)}</b> · траты <b>${fmtMoney(sumCosts)}</b> · ` +
+    `процентный доход <b>${fmtMoney(sumInterest)}</b> · прирост капитала <b>${growth >= 0 ? '+' : '−'}${fmtMoney(Math.abs(growth))}</b>`;
+}
+
+/* точечное обновление чисел (без потери фокуса) */
+function patchComputed() {
+  const rows = computeYear(state.year);
+  paintRows(rows);
+  paintSummary(rows);
+  paintCapitalCards(rows);
+}
+
+function paintCapitalCards(rows) {
+  const startYearCap = capitalAtStartOfYear(state.year);
+  $('#capitalStartValue').textContent = fmtMoney(startYearCap);
+  $('#baseYearLabel').textContent = MIN_YEAR;
+
+  const end = rows.length ? rows[rows.length - 1].end : startYearCap;
+  $('#capitalEndValue').textContent = fmtMoney(end);
+  const growth = end - startYearCap;
+  $('#capitalEndHint').textContent = growth !== 0
+    ? `изменение за год: ${growth > 0 ? '+' : '−'}${fmtMoney(Math.abs(growth))}`
+    : '';
+
+  const bi = $('#capitalBaseInput');
+  bi.disabled = state.year !== MIN_YEAR; // базовый капитал задаётся только для корня цепочки
+  if (document.activeElement !== bi) bi.value = state.capitalStart ? fmtPlain(state.capitalStart) : '';
+  const ri = $('#rateInput');
+  if (document.activeElement !== ri) ri.value = String(yearRate(state.year));
+}
+
+/* ---------------- загрузки файлов (два независимых потока) ---------------- */
+const pendingUploads = { income: [], expense: [] };
+
+function pendingUi(kind) {
+  return kind === 'income'
+    ? { block: '#pendingBlockIn', grid: '#pendingGridIn', saveBtn: '#savePendingBtnIn' }
+    : { block: '#pendingBlock', grid: '#pendingGrid', saveBtn: '#savePendingBtn' };
+}
+
+function renderPending(kind) {
+  const ui = pendingUi(kind);
+  const block = $(ui.block);
+  const arr = pendingUploads[kind];
+  if (!arr.length) { block.classList.add('hidden'); return; }
+  block.classList.remove('hidden');
+  const grid = $(ui.grid);
+  grid.innerHTML = '';
+  arr.forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'asset-card';
+    card.innerHTML = `
+      <img src="${p.url}" alt="">
+      <div class="asset-body">
+        <input type="text" class="p-name" value="${esc(p.name)}" placeholder="Название">
+        <div class="asset-fields">
+          <input type="text" class="p-price" inputmode="decimal" value="${esc(p.price)}" placeholder="Цена, ₽">
+          <button class="icon-btn p-del" title="Убрать">🗑</button>
+        </div>
+      </div>`;
+    $('.p-name', card).addEventListener('input', e => { p.name = e.target.value; });
+    $('.p-price', card).addEventListener('input', e => { p.price = liveMoneyFormat(e.target); });
+    $('.p-del', card).addEventListener('click', () => {
+      URL.revokeObjectURL(p.url);
+      pendingUploads[kind] = pendingUploads[kind].filter(x => x.id !== p.id);
+      renderPending(kind);
+    });
+    grid.appendChild(card);
+  });
+}
+
+async function fileToDataUrl(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 640 / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    const blob = await new Promise(res => canvas.toBlob(res, 'image/webp', 0.85))
+      || await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
+    if (blob) {
+      return await new Promise((res, rej) => {
+        const fr = new FileReader();
+        fr.onload = () => res(fr.result);
+        fr.onerror = rej;
+        fr.readAsDataURL(blob);
+      });
+    }
+  } catch (e) { /* fallback ниже */ }
+  return await new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = rej;
+    fr.readAsDataURL(file);
+  });
+}
+
+async function savePendingUploads(kind) {
+  const arr = pendingUploads[kind];
+  if (!arr.length) return;
+  const ui = pendingUi(kind);
+  const btn = $(ui.saveBtn);
+  btn.disabled = true;
+  btn.textContent = 'Сохраняю…';
+  let ok = 0;
+  for (const p of arr) {
+    try {
+      const dataUrl = await fileToDataUrl(p.file);
+      const asset = {
+        id: uid(),
+        kind,
+        name: (p.name || '').trim() || p.baseName || 'Без названия',
+        price: p.price.trim() === '' ? null : parseNum(p.price),
+        src: dataUrl,
+        sourceName: p.file.name,
+        addedAt: Date.now(),
+      };
+      ASSETS.push(asset);
+      URL.revokeObjectURL(p.url);
+      ok++;
+    } catch (e) {
+      console.error(e);
+      toast(`Не удалось сохранить «${p.name}»`, 'err');
+    }
+  }
+  ASSETS.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  scheduleAssetsSave();
+  pendingUploads[kind] = [];
+  btn.disabled = false;
+  btn.textContent = 'Сохранить все';
+  if (ok) {
+    toast(`Сохранено фото: ${ok}`, 'ok');
+    renderPageByView();
+    renderRails();
+    patchComputed();
+  }
+}
+
+function handleFiles(fileList, kind) {
+  const files = [...fileList].filter(f => f.type.startsWith('image/'));
+  if (!files.length) { toast('Выберите файлы изображений', 'err'); return; }
+  files.forEach(f => {
+    pendingUploads[kind].push({
+      id: uid(),
+      kind,
+      file: f,
+      url: URL.createObjectURL(f),
+      name: f.name.replace(/\.[^.]+$/, ''),
+      baseName: f.name,
+      price: '',
+    });
+  });
+  renderPending(kind);
+}
+
+/* ---------------- страницы управления ассетами ---------------- */
+/* суммарная стоимость фото-ассетов для заголовка блока */
+function refreshAssetsTotal() {
+  const el = $('#assetsTotal');
+  if (!el) return;
+  const items = photoAssetsOfKind('expense');
+  if (!items.length) { el.textContent = ''; return; }
+  const total = items.reduce((s, a) => s + (a.price != null ? a.price : 0), 0);
+  const noPrice = items.filter(a => a.price == null).length;
+  el.innerHTML = `&nbsp;· на <b>${fmtMoney(total)}</b>` + (noPrice ? ` <span class="muted small">(${noPrice} без цены)</span>` : '');
+}
+
+function renderSavedGrid(kind) {
+  const grid = kind === 'income' ? $('#assetsGridIn') : $('#assetsGrid');
+  const countEl = kind === 'income' ? $('#assetsCountIn') : $('#assetsCount');
+  const emptyEl = kind === 'income' ? $('#assetsEmptyIn') : $('#assetsEmpty');
+  const items = photoAssetsOfKind(kind);
+  /* на вкладке «Ассеты» — от самой дорогой позиции к дешёвой (без цены — в конце) */
+  if (kind === 'expense') items.sort((a, b) => (b.price ?? -1) - (a.price ?? -1));
+
+  countEl.textContent = items.length ? `(${items.length})` : '';
+  emptyEl.classList.toggle('hidden', items.length > 0);
+  refreshAssetsTotal();
+  grid.innerHTML = '';
+
+  items.forEach(a => {
+    const card = document.createElement('div');
+    card.className = 'asset-card';
+    card.innerHTML = `
+      <img src="${esc(a.src)}" alt="${esc(a.name)}" loading="lazy">
+      <div class="asset-body">
+        <input type="text" class="a-name" value="${esc(a.name)}">
+        <div class="asset-fields">
+          <input type="text" class="a-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Цена, ₽">
+          <button class="icon-btn a-del" title="Удалить">🗑</button>
+        </div>
+        <div class="asset-card-foot">
+          <span class="asset-price-tag">${(() => {
+            if (usageCount(a.id) > 0) return kind === 'income' ? 'Есть в доходах' : 'Есть в тратах';
+            return a.price != null ? 'в таблицу не добавлено' : 'цена не указана';
+          })()}</span>
+        </div>
+      </div>`;
+
+    const saveSoon = debounce(async () => {
+      a.name = $('.a-name', card).value.trim() || a.name;
+      const pv = $('.a-price', card).value;
+      a.price = pv.trim() === '' ? null : parseNum(pv);
+      scheduleAssetsSave();
+      renderRails();
+      patchComputed();
+      refreshAssetsTotal();
+    }, 400);
+
+    $('.a-name', card).addEventListener('input', saveSoon);
+    $('.a-price', card).addEventListener('input', e => { liveMoneyFormat(e.target); saveSoon(); });
+
+    $('.a-del', card).addEventListener('click', async () => {
+      if (!confirm(`Удалить «${a.name}» из списка? (В уже заполненных месяцах запись останется.)`)) return;
+      ASSETS = ASSETS.filter(x => x.id !== a.id);
+      scheduleAssetsSave();
+      if (a.sourceName) addSkipped(a.sourceName);
+      renderPageByView();
+      renderRails();
+      toast('Фото удалено');
+    });
+
+    grid.appendChild(card);
+  });
+}
+
+/* ---------------- эмодзи-метки: страницы загрузки ---------------- */
+const emojiTagsOfKind = kind => ASSETS.filter(a => a.kind === kind && a.isEmoji);
+
+function renderEmojiGrid(kind) {
+  const grid = kind === 'income' ? $('#emojiGridIn') : $('#emojiGrid');
+  const countEl = kind === 'income' ? $('#emojiCountIn') : $('#emojiCount');
+  const items = emojiTagsOfKind(kind);
+  /* на вкладке «Ассеты» — от самой дорогой метки к дешёвой (без цены — в конце) */
+  if (kind === 'expense') items.sort((a, b) => (b.price ?? -1) - (a.price ?? -1));
+
+  countEl.textContent = items.length ? `(${items.length})` : '';
+  grid.innerHTML = '';
+
+  items.forEach(a => {
+    const card = document.createElement('div');
+    card.className = 'emoji-card';
+    card.innerHTML = `
+      <button class="emoji-big" title="Выбрать эмодзи">${esc(a.emoji || '❓')}</button>
+      <input type="text" class="e-name" value="${esc(a.name)}" placeholder="Название (необязательно)">
+      <div class="asset-fields">
+        <input type="text" class="e-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Сумма, ₽">
+        <button class="icon-btn e-del" title="Удалить метку">🗑</button>
+      </div>`;
+
+    $('.emoji-big', card).addEventListener('click', async () => {
+      openEmojiPicker(a.emoji, async em => {
+        a.emoji = em;
+        scheduleAssetsSave();
+        renderEmojiGrid(kind);
+        renderRails();
+      });
+    });
+
+    const saveSoon = debounce(async () => {
+      a.name = $('.e-name', card).value.trim();
+      const pv = $('.e-price', card).value;
+      a.price = pv.trim() === '' ? null : parseNum(pv);
+      scheduleAssetsSave();
+      renderRails();
+      patchComputed();
+    }, 400);
+
+    $('.e-name', card).addEventListener('input', saveSoon);
+    $('.e-price', card).addEventListener('input', e => { liveMoneyFormat(e.target); saveSoon(); });
+
+    $('.e-del', card).addEventListener('click', async () => {
+      ASSETS = ASSETS.filter(x => x.id !== a.id);
+      scheduleAssetsSave();
+      renderEmojiGrid(kind);
+      renderRails();
+      toast('Метка удалена');
+    });
+
+    grid.appendChild(card);
+  });
+}
+
+async function addEmojiTag(kind) {
+  const a = {
+    id: uid(),
+    kind,
+    isEmoji: true,
+    emoji: kind === 'income' ? '💰' : '🛒',
+    name: '',
+    price: null,
+    addedAt: Date.now(),
+  };
+  ASSETS.push(a);
+  scheduleAssetsSave();
+  ASSETS.sort((x, y) => (y.addedAt || 0) - (x.addedAt || 0));
+  renderEmojiGrid(kind);
+  renderRails();
+}
+
+function renderPageByView() {
+  if (currentView === 'assets') { renderPending('expense'); renderSavedGrid('expense'); renderEmojiGrid('expense'); }
+  if (currentView === 'income') { renderPending('income'); renderSavedGrid('income'); renderEmojiGrid('income'); }
+}
+
+/* связываем старые чипы без assetId с существующими эмодзи-метками (по типу, эмодзи и сумме) */
+function backfillLegacyTagLinks() {
+  let changed = false;
+  const tags = ASSETS.filter(a => a.isEmoji);
+  for (const yk of Object.keys(state.years)) {
+    for (const m of state.years[yk] || []) {
+      const pairs = [[m.incManual, 'income'], [m.expManual, 'expense']];
+      for (const [arr, kind] of pairs) {
+        for (const e of arr || []) {
+          if (e.assetId) continue;
+          const hit = tags.find(t =>
+            t.kind === kind &&
+            (t.emoji || '•') === (e.emoji || '•') &&
+            t.price != null &&
+            Math.abs((t.price || 0) - (e.amount || 0)) < 0.01
+          );
+          if (hit) { e.assetId = hit.id; changed = true; }
+        }
+      }
+    }
+  }
+  if (changed) saveState();
+}
+
+/* ---------------- навигация ---------------- */
+let currentView = 'finance';
+
+function route() {
+  const map = { '#assets': 'assets', '#income': 'income' };
+  currentView = map[location.hash] || 'finance';
+
+  $('#view-finance').classList.toggle('hidden', currentView !== 'finance');
+  $('#view-assets').classList.toggle('hidden', currentView !== 'assets');
+  $('#view-income').classList.toggle('hidden', currentView !== 'income');
+  const navAssets = $('#navAssets'), navIncome = $('#navIncome');
+  if (navAssets) navAssets.classList.toggle('active', currentView === 'assets');
+  if (navIncome) navIncome.classList.toggle('active', currentView === 'income');
+
+  renderPageByView();
+  if (currentView === 'finance') { buildLedger(); renderRails(); }
+  window.scrollTo({ top: 0 });
+}
+
+/* копия db.json в папку, выбранную пользователем (File System Access API) */
+async function saveCopyToFolder() {
+  /* выбор папки — сразу по клику, пока браузер считает действие «живым» */
+  let dir = null;
+  if (window.showDirectoryPicker) {
+    try {
+      dir = await window.showDirectoryPicker({ id: 'budget-backup', mode: 'readwrite' });
+    } catch (e) {
+      if (e && e.name === 'AbortError') return; /* пользователь отменил */
+      console.warn('выбор папки недоступен', e);
+    }
+  }
+
+  let text;
+  try {
+    const res = await fetch(API_DB, { cache: 'no-store' });
+    text = JSON.stringify(await res.json(), null, 2);
+  } catch (e) {
+    toast('Не удалось прочитать базу: ' + e.message, 'err');
+    return;
+  }
+
+  if (dir) {
+    try {
+      const fh = await dir.getFileHandle('db.json', { create: true });
+      const w = await fh.createWritable();
+      await w.write(text);
+      await w.close();
+      toast('Копия db.json сохранена в выбранную папку', 'ok');
+      return;
+    } catch (e) {
+      console.warn('не удалось записать в папку', e);
+      toast('Не удалось записать в папку — скачиваю файлом', 'err');
+    }
+  }
+
+  /* фолбэк: обычное скачивание */
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'db.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast('Копия скачана файлом', 'ok');
+}
+
+/* ---------------- резервные копии ---------------- */
+async function exportBackup() {
+  try {
+    const assets = ASSETS;
+    const payload = {
+      app: 'wishlist',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      config: { state, skipped: getSkipped() },
+      assets,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `wishlist-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast(`Резервная копия скачана (${assets.length} записей в базе)`, 'ok');
+  } catch (e) {
+    toast('Ошибка экспорта: ' + e.message, 'err');
+  }
+}
+
+async function importBackup(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    /* принимаем и файл-копию db.json ({state, skipped, assets}), и старый формат экспорта */
+    const cfgState = data.config ? data.config.state : data.state;
+    const cfgSkipped = data.config ? data.config.skipped : data.skipped;
+    if (!cfgState && !Array.isArray(data.assets)) {
+      throw new Error('это не копия базы Wishlist');
+    }
+    if (!confirm('Заменить все текущие данные копии? Отменить будет нельзя.')) return;
+    await apiPut(API_DB, {
+      state: cfgState,
+      skipped: cfgSkipped || [],
+      assets: data.assets || [],
+    });
+    ASSETS = data.assets || [];
+    if (cfgState) state = Object.assign(defaultState(), cfgState);
+    toast('Копия восстановлена. Перезагружаю…', 'ok');
+    setTimeout(() => location.reload(), 700);
+  } catch (e) {
+    toast('Не удалось прочитать копию: ' + e.message, 'err');
+  } finally {
+    $('#importFile').value = '';
+  }
+}
+
+/* ---------------- инициализация ---------------- */
+function setupUploadZone(zoneSel, inputSel, kind) {
+  const zone = $(zoneSel), fileInput = $(inputSel);
+  if (!zone || !fileInput) return;
+  zone.addEventListener('click', () => fileInput.click());
+  zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('dragover'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
+  zone.addEventListener('drop', e => {
+    e.preventDefault();
+    zone.classList.remove('dragover');
+    handleFiles(e.dataTransfer.files, kind);
+  });
+  fileInput.addEventListener('change', () => { handleFiles(fileInput.files, kind); fileInput.value = ''; });
+}
+
+function renderYearLabel() {
+  $('#yearLabel').textContent = state.year;
+  $('#yearPrev').disabled = state.year <= MIN_YEAR;
+}
+
+function bindStaticEvents() {
+  const bi = $('#capitalBaseInput');
+  bi.addEventListener('input', e => {
+    state.capitalStart = e.target.value.trim() === '' ? 0 : parseNum(e.target.value);
+    saveState();
+    patchComputed();
+  });
+  bi.addEventListener('focus', () => { bi.value = bi.value.replace(/[\s\u00A0]/g, ''); });
+  bi.addEventListener('blur', () => { bi.value = state.capitalStart ? fmtPlain(state.capitalStart) : ''; });
+
+  $('#rateInput').addEventListener('input', e => {
+    ensureYearSettings(state.year).rate = e.target.value.trim() === '' ? 0 : parseNum(e.target.value);
+    saveState();
+    patchComputed();
+  });
+
+  $('#yearPrev').addEventListener('click', () => {
+    if (state.year <= MIN_YEAR) return;
+    state.year--; stampCurrentYear(); renderYearLabel(); buildLedger();
+  });
+  $('#yearNext').addEventListener('click', () => {
+    state.year++; stampCurrentYear(); renderYearLabel(); buildLedger();
+  });
+  $('#yearToday').addEventListener('click', () => {
+    state.year = Math.max(MIN_YEAR, new Date().getFullYear());
+    stampCurrentYear(); renderYearLabel(); buildLedger();
+  });
+
+  setupUploadZone('#uploadZone', '#fileInput', 'expense');
+  setupUploadZone('#uploadZoneIn', '#fileInputIn', 'income');
+  $('#savePendingBtn').addEventListener('click', () => savePendingUploads('expense'));
+  $('#savePendingBtnIn').addEventListener('click', () => savePendingUploads('income'));
+  $('#addEmojiBtn').addEventListener('click', () => addEmojiTag('expense'));
+  $('#addEmojiBtnIn').addEventListener('click', () => addEmojiTag('income'));
+
+  $('#exportBtn').addEventListener('click', exportBackup);
+  $('#saveCopyBtn').addEventListener('click', saveCopyToFolder);
+  $('#importBtn').addEventListener('click', () => $('#importFile').click());
+  $('#importFile').addEventListener('change', e => { if (e.target.files[0]) importBackup(e.target.files[0]); });
+
+  window.addEventListener('hashchange', route);
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    closeExpPop();
+    closeLightbox();
+    if (document.querySelector('.costs-modal')) closeModal();
+  });
+}
+
+(async function init() {
+  await loadPersisted();
+  bindStaticEvents();
+  $('#capitalBaseInput').value = state.capitalStart ? fmtPlain(state.capitalStart) : '';
+  $('#rateInput').value = String(yearRate(state.year));
+  renderYearLabel();
+  stampCurrentYear();
+
+  try {
+    await seedFromFolder();
+    backfillLegacyTagLinks();
+  } catch (e) {
+    console.warn('assets init failed', e);
+  }
+
+  route();
+})();
