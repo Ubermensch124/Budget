@@ -1238,7 +1238,64 @@ function setBackupStatus(text, kind) {
   el.className = 'backup-status' + (kind ? ' ' + kind : '');
 }
 
-async function writeDbCopyToDir(dir) {
+/* статус с отметкой времени и состава копии */
+function backupStatusText(extra) {
+  const t = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  return `🔄 Автокопия: включена — папка «${backupDirName}»${extra ? ' · ' + extra : ''} · обновлено ${t}`;
+}
+
+/* копия всех фото из серверной папки Assets в подпапку бэкапа.
+   Загруженные через сайт фото уже лежат внутри db.json (base64), поэтому
+   отдельного переноса не требуют — копия Assets даёт полное восстановление. */
+async function writeBackupPhotos(dir) {
+  let html;
+  try {
+    const res = await fetch('Assets/', { cache: 'no-store' });
+    if (!res.ok) return 0;
+    html = await res.text();
+  } catch { return 0; }
+
+  const imgRe = /href="([^"]+\.(?:jpe?g|png|webp|gif|avif|svg))"/gi;
+  const wanted = new Set();
+  for (const m of html.matchAll(imgRe)) wanted.add(decodeURIComponent(m[1].split('/').pop()));
+  if (!wanted.size) return 0;
+
+  let sub;
+  try {
+    sub = await dir.getDirectoryHandle('Assets', { create: true });
+  } catch (e) {
+    console.warn('не удалось создать подпапку Assets в бэкапе', e);
+    return 0;
+  }
+  let n = 0;
+  for (const fileName of wanted) {
+    try {
+      const res = await fetch('Assets/' + encodeURIComponent(fileName), { cache: 'no-store' });
+      if (!res.ok) continue;
+      const fh = await sub.getFileHandle(fileName, { create: true });
+      const w = await fh.createWritable();
+      await w.write(await res.arrayBuffer());
+      await w.close();
+      n++;
+    } catch (e) { console.warn('не удалось скопировать фото в бэкап', fileName, e); }
+  }
+
+  /* удаляем из подпапки бэкапа фото, которых уже нет в Assets */
+  try {
+    const stale = [];
+    for await (const [name, handle] of sub.entries()) {
+      if (handle.kind === 'file' && !wanted.has(name) && /\.(jpe?g|png|webp|gif|avif|svg)$/i.test(name)) stale.push(name);
+    }
+    for (const name of stale) {
+      try { await sub.removeEntry(name); } catch (e) { console.warn('не удалось удалить устаревшее фото из бэкапа', name, e); }
+    }
+  } catch (e) { console.warn('очистка подпапки Assets в бэкапе не удалась', e); }
+
+  return n;
+}
+
+/* полная копия в папку: db.json + все фото из Assets */
+async function writeFullBackup(dir) {
   const res = await fetch(API_DB, { cache: 'no-store' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const text = JSON.stringify(await res.json(), null, 2);
@@ -1246,14 +1303,16 @@ async function writeDbCopyToDir(dir) {
   const w = await fh.createWritable();
   await w.write(text);
   await w.close();
+  const photos = await writeBackupPhotos(dir);
+  return { photos };
 }
 
 /* обновление копии — с дебаунсом, чтобы серия изменений дала одну запись */
 const syncBackupToFolder = debounce(async () => {
   if (!backupDir || backupBroken) return;
   try {
-    await writeDbCopyToDir(backupDir);
-    setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
+    const { photos } = await writeFullBackup(backupDir);
+    setBackupStatus(backupStatusText(photos ? `db.json + ${photos} фото` : 'db.json'));
   } catch (e) {
     backupBroken = true;
     setBackupStatus(`⚠️ Автокопия в папку «${backupDirName}» не работает (${e && e.message ? e.message : e}). Выберите папку заново`, 'err');
@@ -1307,7 +1366,7 @@ async function restoreBackupHandle() {
   document.addEventListener('keydown', ask);
 }
 
-/* копия db.json в папку, выбранную пользователем (File System Access API);
+/* копия db.json и всех фото в папку, выбранную пользователем (File System Access API);
    после выбора папка запоминается — копия обновляется автоматически */
 async function saveCopyToFolder() {
   /* выбор папки — сразу по клику, пока браузер считает действие «живым» */
@@ -1321,6 +1380,25 @@ async function saveCopyToFolder() {
     }
   }
 
+  if (dir) {
+    try {
+      const { photos } = await writeFullBackup(dir);
+      /* запоминаем папку и включаем автообновление копии */
+      backupDir = dir;
+      backupDirName = dir.name;
+      backupBroken = false;
+      try { await idbPutConfig(BACKUP_DIR_KEY, { dir, name: dir.name }); }
+      catch (e) { console.warn('не удалось запомнить папку для автокопии', e); }
+      setBackupStatus(backupStatusText(photos ? `db.json + ${photos} фото` : 'db.json'));
+      toast(`Копия сохранена: db.json${photos ? ` + ${photos} фото из Assets` : ''}. Теперь всё будет обновляться автоматически`, 'ok');
+      return;
+    } catch (e) {
+      console.warn('не удалось записать в папку', e);
+      toast('Не удалось записать в папку — скачиваю db.json файлом', 'err');
+    }
+  }
+
+  /* фолбэк: обычное скачивание db.json */
   let text;
   try {
     const res = await fetch(API_DB, { cache: 'no-store' });
@@ -1329,29 +1407,6 @@ async function saveCopyToFolder() {
     toast('Не удалось прочитать базу: ' + e.message, 'err');
     return;
   }
-
-  if (dir) {
-    try {
-      const fh = await dir.getFileHandle('db.json', { create: true });
-      const w = await fh.createWritable();
-      await w.write(text);
-      await w.close();
-      /* запоминаем папку и включаем автообновление копии */
-      backupDir = dir;
-      backupDirName = dir.name;
-      backupBroken = false;
-      try { await idbPutConfig(BACKUP_DIR_KEY, { dir, name: dir.name }); }
-      catch (e) { console.warn('не удалось запомнить папку для автокопии', e); }
-      setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
-      toast('Копия сохранена. Теперь db.json в папке будет обновляться автоматически при каждом изменении базы', 'ok');
-      return;
-    } catch (e) {
-      console.warn('не удалось записать в папку', e);
-      toast('Не удалось записать в папку — скачиваю файлом', 'err');
-    }
-  }
-
-  /* фолбэк: обычное скачивание */
   const blob = new Blob([text], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
