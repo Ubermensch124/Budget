@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Wishlist — финансы и вишлист</title>
-<link rel="stylesheet" href="css/style.css?v=34">
+<link rel="stylesheet" href="css/style.css?v=44">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
 </head>
 <body>
@@ -77,13 +77,12 @@
       </div>
 
       <aside class="assets-rail" id="assetsRail">
+        <input type="search" class="rail-search" id="railSearch" placeholder="Поиск по названию…" autocomplete="off">
         <div class="rail-title">Ассеты</div>
-        <div class="rail-hint">Перетащите фото покупки<br>на месяц в таблице</div>
         <div class="rail-list" id="railOutList"></div>
         <a class="rail-upload-link" href="#assets">+ Загрузить ассеты</a>
         <hr class="rail-divider">
         <div class="rail-title">Финансы</div>
-        <div class="rail-hint">Фото доходов — перетащите<br>на месяц в таблице</div>
         <div class="rail-list" id="railInList"></div>
         <a class="rail-upload-link" href="#income">+ Загрузить доходы</a>
       </aside>
@@ -139,7 +138,7 @@
       <input type="file" id="fileInput" accept="image/*" multiple hidden>
       <div class="upload-inner">
         <div class="upload-icon">📷</div>
-        <div>Нажмите или перетащите фотографии сюда</div>
+        <div>Нажмите, перетащите или вставьте (Ctrl+V) фотографии сюда</div>
         <div class="muted small">JPG, PNG, WEBP — после загрузки укажите название и стоимость</div>
       </div>
     </div>
@@ -179,6 +178,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=36"></script>
+<script src="js/app.js?v=47"></script>
 </body>
 </html>

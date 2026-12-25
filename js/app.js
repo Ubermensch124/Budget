@@ -28,6 +28,13 @@ function parseNum(str) {
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
+/* нормализация ссылки: добавляем https:// при отсутствии схемы */
+const normalizeUrl = u => {
+  u = String(u || '').trim();
+  if (!u) return '';
+  return /^https?:\/\//i.test(u) ? u : 'https://' + u;
+};
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
@@ -402,9 +409,11 @@ function openMonthCostsModal(monthIdx) {
     ? `<div class="costs-photos">${items.map((it, i2) => {
         const a = assetById(it.assetId);
         const src = a ? a.src : '';
+        const link = a ? normalizeUrl(a.link) : '';
         return `<div class="cost-photo" data-src="${esc(src)}" title="${esc(it.name)} · клик — увеличить">
           ${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : '<div class="cost-photo-noimg">🖼️</div>'}
           <div class="cost-photo-meta"><b>${esc(it.name || 'без названия')}</b><span>${fmtMoney(itemPrice(it))}</span></div>
+          ${link ? `<a class="cost-photo-link" href="${esc(link)}" target="_blank" rel="noopener" title="Открыть товар">🔗 Ссылка на товар</a>` : ''}
         </div>`;
       }).join('')}</div>`
     : '<div class="muted small" style="margin:10px 0">Фото покупок за этот месяц нет — перетащите их из боковой панели «Ассеты».</div>';
@@ -432,6 +441,9 @@ function openMonthCostsModal(monthIdx) {
   $('#costsClose', ov).onclick = closeModal;
   $$('.cost-photo', ov).forEach(el => {
     el.addEventListener('click', () => { if (el.dataset.src) openLightbox(el.dataset.src); });
+  });
+  $$('.cost-photo-link', ov).forEach(el => {
+    el.addEventListener('click', e => e.stopPropagation()); /* клик по ссылке не открывает лайтбокс */
   });
   ov.addEventListener('mousedown', e => { if (e.target === ov) closeModal(); });
 }
@@ -575,16 +587,33 @@ function buildRailCard(a, listEl) {
   listEl.appendChild(card);
 }
 
+/* поиск в боковой панели: по названию (у эмодзи-меток — ещё и по самому эмодзи) */
+let railSearchQuery = '';
+const railMatchesSearch = a => {
+  if (!railSearchQuery) return true;
+  return (a.name || '').toLowerCase().includes(railSearchQuery)
+    || (a.emoji || '').toLowerCase().includes(railSearchQuery);
+};
+
 function renderRails() {
   [['#railInList', 'income'], ['#railOutList', 'expense']].forEach(([sel, kind]) => {
     const list = $(sel);
     if (!list) return;
     const items = railAssetsOfKind(kind)
       .slice()
-      /* неиспользованные — первыми; внутри группы порядок по дате добавления (новые сверху) */
-      .sort((x, y) => usageCount(x.id) - usageCount(y.id));
+      .filter(railMatchesSearch)
+      /* сначала непотраченные, затем потраченные; внутри группы — от дешёвой к дорогой (без цены — в конце) */
+      .sort((x, y) => {
+        const used = (usageCount(x.id) > 0) - (usageCount(y.id) > 0);
+        if (used) return used;
+        const px = x.price ?? Number.MAX_SAFE_INTEGER;
+        const py = y.price ?? Number.MAX_SAFE_INTEGER;
+        return px - py;
+      });
     if (!items.length) {
-      list.innerHTML = `<div class="rail-empty">Нет фото.<br>Добавьте их на странице «${kind === 'income' ? 'Финансы' : 'Ассеты'}».</div>`;
+      list.innerHTML = railSearchQuery
+        ? `<div class="rail-empty">Ничего не найдено по запросу «${esc(railSearchQuery)}».</div>`
+        : `<div class="rail-empty">Нет фото.<br>Добавьте их на странице «${kind === 'income' ? 'Финансы' : 'Ассеты'}».</div>`;
       return;
     }
     list.innerHTML = '';
@@ -903,18 +932,33 @@ function renderPending(kind) {
   arr.forEach(p => {
     const card = document.createElement('div');
     card.className = 'asset-card';
+    const showLink = kind === 'expense';
     card.innerHTML = `
       <img src="${p.url}" alt="">
+      <button class="a-del-img" title="Убрать">✕</button>
       <div class="asset-body">
         <input type="text" class="p-name" value="${esc(p.name)}" placeholder="Название">
-        <div class="asset-fields">
-          <input type="text" class="p-price" inputmode="decimal" value="${esc(p.price)}" placeholder="Цена, ₽">
-          <button class="icon-btn p-del" title="Убрать">🗑</button>
-        </div>
+        <input type="text" class="p-price" inputmode="decimal" value="${esc(p.price)}" placeholder="Цена, ₽">
+        ${showLink ? `<div class="asset-link">
+          <input type="text" class="p-link" placeholder="Ссылка на товар" value="${esc(p.link || '')}">
+          <button class="icon-btn p-open" title="Открыть ссылку на товар"${p.link ? '' : ' hidden'}>↗</button>
+        </div>` : ''}
       </div>`;
     $('.p-name', card).addEventListener('input', e => { p.name = e.target.value; });
     $('.p-price', card).addEventListener('input', e => { p.price = liveMoneyFormat(e.target); });
-    $('.p-del', card).addEventListener('click', () => {
+    if (showLink) {
+      const linkInput = $('.p-link', card);
+      const openBtn = $('.p-open', card);
+      linkInput.addEventListener('input', e => {
+        p.link = e.target.value.trim();
+        openBtn.hidden = !p.link;
+      });
+      openBtn.addEventListener('click', () => {
+        const url = normalizeUrl(linkInput.value);
+        if (url) window.open(url, '_blank', 'noopener');
+      });
+    }
+    $('.a-del-img', card).addEventListener('click', () => {
       URL.revokeObjectURL(p.url);
       pendingUploads[kind] = pendingUploads[kind].filter(x => x.id !== p.id);
       renderPending(kind);
@@ -970,6 +1014,8 @@ async function savePendingUploads(kind) {
         sourceName: p.file.name,
         addedAt: Date.now(),
       };
+      const link = (p.link || '').trim();
+      if (link) asset.link = link;
       ASSETS.push(asset);
       URL.revokeObjectURL(p.url);
       ok++;
@@ -1003,6 +1049,7 @@ function handleFiles(fileList, kind) {
       name: f.name.replace(/\.[^.]+$/, ''),
       baseName: f.name,
       price: '',
+      link: '',
     });
   });
   renderPending(kind);
@@ -1036,14 +1083,17 @@ function renderSavedGrid(kind) {
   items.forEach(a => {
     const card = document.createElement('div');
     card.className = 'asset-card';
+    const showLink = kind === 'expense';
     card.innerHTML = `
-      <img src="${esc(a.src)}" alt="${esc(a.name)}" loading="lazy">
+      <img class="a-photo" src="${esc(a.src)}" alt="${esc(a.name)}" loading="lazy" title="${esc(a.name)} · клик — увеличить">
+      <button class="a-del-img" title="Удалить ассет">✕</button>
       <div class="asset-body">
         <input type="text" class="a-name" value="${esc(a.name)}">
-        <div class="asset-fields">
-          <input type="text" class="a-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Цена, ₽">
-          <button class="icon-btn a-del" title="Удалить">🗑</button>
-        </div>
+        <input type="text" class="a-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Цена, ₽">
+        ${showLink ? `<div class="asset-link">
+          <input type="text" class="a-link" placeholder="Ссылка на товар" value="${esc(a.link || '')}">
+          <button class="icon-btn a-open" title="Открыть ссылку на товар"${a.link ? '' : ' hidden'}>↗</button>
+        </div>` : ''}
         <div class="asset-card-foot">
           <span class="asset-price-tag">${(() => {
             if (usageCount(a.id) > 0) return kind === 'income' ? 'Есть в доходах' : 'Есть в тратах';
@@ -1056,6 +1106,10 @@ function renderSavedGrid(kind) {
       a.name = $('.a-name', card).value.trim() || a.name;
       const pv = $('.a-price', card).value;
       a.price = pv.trim() === '' ? null : parseNum(pv);
+      if (showLink) {
+        const lv = $('.a-link', card).value.trim();
+        if (lv) a.link = lv; else delete a.link;
+      }
       scheduleAssetsSave();
       renderRails();
       patchComputed();
@@ -1064,8 +1118,24 @@ function renderSavedGrid(kind) {
 
     $('.a-name', card).addEventListener('input', saveSoon);
     $('.a-price', card).addEventListener('input', e => { liveMoneyFormat(e.target); saveSoon(); });
+    const photo = $('.a-photo', card);
+    if (photo && a.src) photo.addEventListener('click', () => openLightbox(a.src));
+    if (showLink) {
+      const linkInput = $('.a-link', card);
+      const openBtn = $('.a-open', card);
+      linkInput.addEventListener('input', e => {
+        openBtn.hidden = !e.target.value.trim();
+        saveSoon();
+      });
+      openBtn.addEventListener('click', () => {
+        let url = linkInput.value.trim();
+        if (!url) return;
+        if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+        window.open(url, '_blank', 'noopener');
+      });
+    }
 
-    $('.a-del', card).addEventListener('click', async () => {
+    $('.a-del-img', card).addEventListener('click', async () => {
       if (!confirm(`Удалить «${a.name}» из списка? (В уже заполненных месяцах запись останется.)`)) return;
       ASSETS = ASSETS.filter(x => x.id !== a.id);
       scheduleAssetsSave();
@@ -1096,12 +1166,10 @@ function renderEmojiGrid(kind) {
     const card = document.createElement('div');
     card.className = 'emoji-card';
     card.innerHTML = `
+      <button class="a-del-img" title="Удалить метку">✕</button>
       <button class="emoji-big" title="Выбрать эмодзи">${esc(a.emoji || '❓')}</button>
       <input type="text" class="e-name" value="${esc(a.name)}" placeholder="Название (необязательно)">
-      <div class="asset-fields">
-        <input type="text" class="e-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Сумма, ₽">
-        <button class="icon-btn e-del" title="Удалить метку">🗑</button>
-      </div>`;
+      <input type="text" class="e-price" inputmode="decimal" value="${a.price != null ? fmtPlain(a.price) : ''}" placeholder="Сумма, ₽">`;
 
     $('.emoji-big', card).addEventListener('click', async () => {
       openEmojiPicker(a.emoji, async em => {
@@ -1124,7 +1192,8 @@ function renderEmojiGrid(kind) {
     $('.e-name', card).addEventListener('input', saveSoon);
     $('.e-price', card).addEventListener('input', e => { liveMoneyFormat(e.target); saveSoon(); });
 
-    $('.e-del', card).addEventListener('click', async () => {
+    $('.a-del-img', card).addEventListener('click', async () => {
+      if (!confirm(`Удалить эмодзи-метку${a.name ? ` «${a.name}»` : ''}? (В уже заполненных месяцах запись останется.)`)) return;
       ASSETS = ASSETS.filter(x => x.id !== a.id);
       scheduleAssetsSave();
       renderEmojiGrid(kind);
@@ -1530,6 +1599,32 @@ function bindStaticEvents() {
 
   setupUploadZone('#uploadZone', '#fileInput', 'expense');
   setupUploadZone('#uploadZoneIn', '#fileInputIn', 'income');
+
+  /* вставка фото из буфера обмена по Ctrl+V на вкладке «Ассеты» */
+  document.addEventListener('paste', e => {
+    if (currentView !== 'assets') return;
+    const dt = e.clipboardData;
+    if (!dt || !dt.items) return;
+    const files = [];
+    for (let i = 0; i < dt.items.length; i++) {
+      const item = dt.items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return; /* в буфере нет картинки — не мешаем обычной вставке текста */
+    e.preventDefault();
+    handleFiles(files, 'expense');
+    toast(`Из буфера обмена добавлено фото: ${files.length}. Укажите стоимость и нажмите «Сохранить все ассеты».`, 'ok');
+  });
+
+  /* поиск по названию в боковой панели — фильтрует оба списка */
+  $('#railSearch').addEventListener('input', e => {
+    railSearchQuery = e.target.value.trim().toLowerCase();
+    renderRails();
+  });
+
   $('#savePendingBtn').addEventListener('click', () => savePendingUploads('expense'));
   $('#savePendingBtnIn').addEventListener('click', () => savePendingUploads('income'));
   $('#addEmojiBtn').addEventListener('click', () => addEmojiTag('expense'));
