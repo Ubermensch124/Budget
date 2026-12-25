@@ -148,6 +148,19 @@ main { max-width: 1280px; margin: 0 auto; padding: 26px 22px 80px; }
 
 .card-hint { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
 
+/* «Капитал на конец года»: светло-зелёная заливка по проценту достижения цели */
+.card-end { position: relative; overflow: hidden; }
+.card-end > *:not(.goal-fill) { position: relative; }
+.goal-fill {
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: 0;
+  background: linear-gradient(90deg, rgba(26, 158, 92, .14), rgba(26, 158, 92, .30));
+  pointer-events: none;
+  transition: width .5s ease;
+}
+.goal-fill.done { background: linear-gradient(90deg, rgba(26, 158, 92, .26), rgba(26, 158, 92, .48)); }
+
 /* ---------- year row ---------- */
 .year-row {
   display: flex;
@@ -724,6 +737,9 @@ td.col-net, td.col-balance { text-align: right; }
   padding-top: 20px;
   border-top: 1px solid var(--line);
 }
+.backup-status { flex-basis: 100%; text-align: center; color: var(--muted); font-size: 12px; }
+.backup-status:empty { display: none; }
+.backup-status.err { color: var(--red); }
 
 /* ---------- responsive ---------- */
 @media (max-width: 960px) {

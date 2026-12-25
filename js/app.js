@@ -92,6 +92,7 @@ async function apiPut(url, obj) {
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     serverOnline = true;
+    syncBackupToFolder(); /* каждое изменение базы -> обновить копию db.json в папке */
   } catch (e) {
     serverOnline = false;
     console.warn('не удалось сохранить на сервере', e);
@@ -279,6 +280,13 @@ function yearRate(year) {
   return year <= MIN_YEAR ? (state.ratePercent || 0) : yearRate(year - 1);
 }
 
+/* цель к концу года; новый год наследует цель предыдущего, пока своя не задана */
+function yearGoal(year) {
+  const s = state.yearSettings && state.yearSettings[String(year)];
+  if (s && s.goal != null) return s.goal;
+  return year <= MIN_YEAR ? 0 : yearGoal(year - 1);
+}
+
 const chainFactorFor = year => yearRate(year) / 100 / 12;
 
 function capitalAtStartOfYear(year) {
@@ -297,6 +305,7 @@ function stampCurrentYear() {
   const s = ensureYearSettings(state.year);
   s.base = capitalAtStartOfYear(state.year);
   if (s.rate == null) s.rate = yearRate(state.year);
+  if (s.goal == null) s.goal = yearGoal(state.year);
   saveState();
 }
 
@@ -844,15 +853,34 @@ function paintCapitalCards(rows) {
   const end = rows.length ? rows[rows.length - 1].end : startYearCap;
   $('#capitalEndValue').textContent = fmtMoney(end);
   const growth = end - startYearCap;
-  $('#capitalEndHint').textContent = growth !== 0
+
+  /* цель к концу года: заливка карточки светло-зелёным по проценту достижения */
+  const goal = yearGoal(state.year);
+  const pct = goal > 0 && end > 0 ? end / goal * 100 : 0;
+  const fill = $('#goalFill');
+  if (fill) {
+    fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    fill.classList.toggle('done', pct >= 100);
+  }
+
+  let hint = growth !== 0
     ? `изменение за год: ${growth > 0 ? '+' : '−'}${fmtMoney(Math.abs(growth))}`
     : '';
+  if (goal > 0) {
+    const goalText = pct >= 100
+      ? `цель ${fmtMoney(goal)} достигнута 🎯`
+      : `цель ${fmtMoney(goal)} — достигнуто ${Math.round(pct)}%`;
+    hint = hint ? `${hint} · ${goalText}` : goalText;
+  }
+  $('#capitalEndHint').textContent = hint;
 
   const bi = $('#capitalBaseInput');
   bi.disabled = state.year !== MIN_YEAR; // базовый капитал задаётся только для корня цепочки
   if (document.activeElement !== bi) bi.value = state.capitalStart ? fmtPlain(state.capitalStart) : '';
   const ri = $('#rateInput');
   if (document.activeElement !== ri) ri.value = String(yearRate(state.year));
+  const gi = $('#goalInput');
+  if (gi && document.activeElement !== gi) gi.value = yearGoal(state.year) ? fmtPlain(yearGoal(state.year)) : '';
 }
 
 /* ---------------- загрузки файлов (два независимых потока) ---------------- */
@@ -1173,7 +1201,114 @@ function route() {
   window.scrollTo({ top: 0 });
 }
 
-/* копия db.json в папку, выбранную пользователем (File System Access API) */
+/* ---------------- автокопия db.json в выбранную папку ----------------
+   Папка запоминается в IndexedDB (handle File System Access API), и копия
+   db.json перезаписывается после каждого успешного сохранения базы на сервере,
+   а также при открытии страницы и раз в 2 минуты (на случай изменений из
+   других вкладок/устройств). Работает в Chrome/Edge; в остальных браузерах
+   кнопка отдаёт копию обычным скачиванием. */
+const BACKUP_DIR_KEY = 'backupDir';
+let backupDir = null;        /* FileSystemDirectoryHandle или null */
+let backupDirName = '';
+let backupBroken = false;
+
+async function idbPutConfig(key, value) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CFG, 'readwrite');
+    tx.objectStore(STORE_CFG).put({ key, value });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbGetConfig(key) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const rq = db.transaction(STORE_CFG, 'readonly').objectStore(STORE_CFG).get(key);
+    rq.onsuccess = () => resolve(rq.result ? rq.result.value : null);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+
+function setBackupStatus(text, kind) {
+  const el = $('#backupStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'backup-status' + (kind ? ' ' + kind : '');
+}
+
+async function writeDbCopyToDir(dir) {
+  const res = await fetch(API_DB, { cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const text = JSON.stringify(await res.json(), null, 2);
+  const fh = await dir.getFileHandle('db.json', { create: true });
+  const w = await fh.createWritable();
+  await w.write(text);
+  await w.close();
+}
+
+/* обновление копии — с дебаунсом, чтобы серия изменений дала одну запись */
+const syncBackupToFolder = debounce(async () => {
+  if (!backupDir || backupBroken) return;
+  try {
+    await writeDbCopyToDir(backupDir);
+    setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
+  } catch (e) {
+    backupBroken = true;
+    setBackupStatus(`⚠️ Автокопия в папку «${backupDirName}» не работает (${e && e.message ? e.message : e}). Выберите папку заново`, 'err');
+    console.warn('автокопия в папку не удалась', e);
+  }
+}, 1200);
+
+/* восстановление выбранной папки после перезагрузки страницы */
+async function restoreBackupHandle() {
+  if (!window.showDirectoryPicker) {
+    setBackupStatus('📁 Автокопия в папку недоступна в этом браузере (нужен Chrome/Edge)');
+    return;
+  }
+  let saved;
+  try { saved = await idbGetConfig(BACKUP_DIR_KEY); } catch { return; }
+  if (!saved || !saved.dir) return;
+  backupDir = saved.dir;
+  backupDirName = saved.name || saved.dir.name || '';
+
+  let perm;
+  try { perm = await backupDir.queryPermission({ mode: 'readwrite' }); }
+  catch (e) { console.warn('не удалось проверить доступ к папке', e); return; }
+
+  if (perm === 'granted') {
+    setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
+    syncBackupToFolder(); /* сразу актуализируем копию */
+    return;
+  }
+  if (perm !== 'prompt') {
+    setBackupStatus(`⚠️ Доступ к папке «${backupDirName}» запрещён — выберите папку заново`, 'err');
+    return;
+  }
+  /* браузер требует подтверждение: запросим его при первом действии пользователя */
+  setBackupStatus(`🔄 Автокопия: подтвердите доступ к папке «${backupDirName}» — кликните в любом месте страницы`);
+  const ask = async () => {
+    document.removeEventListener('pointerdown', ask);
+    document.removeEventListener('keydown', ask);
+    try {
+      const p = await backupDir.requestPermission({ mode: 'readwrite' });
+      if (p === 'granted') {
+        setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
+        syncBackupToFolder();
+      } else {
+        setBackupStatus(`⚠️ Доступ к папке «${backupDirName}» запрещён — выберите папку заново`, 'err');
+      }
+    } catch (e) {
+      console.warn('подтверждение доступа к папке не удалось', e);
+    }
+  };
+  document.addEventListener('pointerdown', ask);
+  document.addEventListener('keydown', ask);
+}
+
+/* копия db.json в папку, выбранную пользователем (File System Access API);
+   после выбора папка запоминается — копия обновляется автоматически */
 async function saveCopyToFolder() {
   /* выбор папки — сразу по клику, пока браузер считает действие «живым» */
   let dir = null;
@@ -1201,7 +1336,14 @@ async function saveCopyToFolder() {
       const w = await fh.createWritable();
       await w.write(text);
       await w.close();
-      toast('Копия db.json сохранена в выбранную папку', 'ok');
+      /* запоминаем папку и включаем автообновление копии */
+      backupDir = dir;
+      backupDirName = dir.name;
+      backupBroken = false;
+      try { await idbPutConfig(BACKUP_DIR_KEY, { dir, name: dir.name }); }
+      catch (e) { console.warn('не удалось запомнить папку для автокопии', e); }
+      setBackupStatus(`🔄 Автокопия: включена — папка «${backupDirName}»`);
+      toast('Копия сохранена. Теперь db.json в папке будет обновляться автоматически при каждом изменении базы', 'ok');
       return;
     } catch (e) {
       console.warn('не удалось записать в папку', e);
@@ -1310,6 +1452,15 @@ function bindStaticEvents() {
     patchComputed();
   });
 
+  const gi = $('#goalInput');
+  gi.addEventListener('input', e => {
+    ensureYearSettings(state.year).goal = e.target.value.trim() === '' ? 0 : parseNum(e.target.value);
+    saveState();
+    patchComputed();
+  });
+  gi.addEventListener('focus', () => { gi.value = gi.value.replace(/[\s\u00A0]/g, ''); });
+  gi.addEventListener('blur', () => { gi.value = yearGoal(state.year) ? fmtPlain(yearGoal(state.year)) : ''; });
+
   $('#yearPrev').addEventListener('click', () => {
     if (state.year <= MIN_YEAR) return;
     state.year--; stampCurrentYear(); renderYearLabel(); buildLedger();
@@ -1346,8 +1497,12 @@ function bindStaticEvents() {
 (async function init() {
   await loadPersisted();
   bindStaticEvents();
+  restoreBackupHandle(); /* запоминаем папку автокопии, если она уже выбиралась */
+  /* страховка: копия актуализируется и без локальных изменений (другие вкладки/устройства) */
+  setInterval(() => { if (document.visibilityState === 'visible') syncBackupToFolder(); }, 120000);
   $('#capitalBaseInput').value = state.capitalStart ? fmtPlain(state.capitalStart) : '';
   $('#rateInput').value = String(yearRate(state.year));
+  $('#goalInput').value = yearGoal(state.year) ? fmtPlain(yearGoal(state.year)) : '';
   renderYearLabel();
   stampCurrentYear();
 

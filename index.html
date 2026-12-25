@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Wishlist — финансы и вишлист</title>
-<link rel="stylesheet" href="css/style.css?v=31">
+<link rel="stylesheet" href="css/style.css?v=34">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
 </head>
 <body>
@@ -36,9 +36,14 @@
           <input type="text" id="rateInput" class="rate-input" inputmode="decimal" autocomplete="off">
           <span>% годовых</span>
         </div>
-        <div class="card-hint">Год начинается с остатка конца предыдущего года; ставка настраивается отдельно для каждого года</div>
+        <div class="rate-line">
+          <label for="goalInput">Цель к концу года:</label>
+          <input type="text" id="goalInput" class="rate-input wide" inputmode="decimal" autocomplete="off">
+          <span>₽</span>
+        </div>
       </div>
       <div class="card card-end">
+        <div class="goal-fill" id="goalFill"></div>
         <div class="card-title">Капитал на конец года</div>
         <div class="card-value big" id="capitalEndValue">—</div>
         <div class="card-hint" id="capitalEndHint"></div>
@@ -162,7 +167,7 @@
   </section>
 
   <footer class="data-footer">
-    <span class="muted small">Данные хранятся на сервере в томе контейнера (db.json) и переживают обновления образа и перезапуски.</span>
+    <span class="backup-status" id="backupStatus" title="Копия db.json в выбранной папке обновляется автоматически после каждого изменения базы"></span>
     <button class="btn" id="exportBtn" title="Скачать JSON-копию всех данных">💾 Скачать резервную копию</button>
     <button class="btn" id="saveCopyBtn" title="Выбрать папку на компьютере и сохранить туда копию db.json">📁 Сохранить копию в папку…</button>
     <button class="btn" id="importBtn" title="Загрузить ранее скачанную копию">📂 Восстановить из копии</button>
@@ -174,6 +179,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=31"></script>
+<script src="js/app.js?v=34"></script>
 </body>
 </html>
