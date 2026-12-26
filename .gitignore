@@ -8,3 +8,6 @@ __pycache__/
 Assets/
 Finance/
 Design.png
+
+# личные таблицы Excel (например, Example.xlsx с логикой бюджета)
+*.xlsx

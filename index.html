@@ -4,22 +4,35 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Wishlist — финансы и вишлист</title>
-<link rel="stylesheet" href="css/style.css?v=45">
+<link rel="stylesheet" href="css/style.css?v=62">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
 </head>
 <body>
 
 <header class="topbar">
+  <a href="#home" class="back-link hidden" id="topbarBack" title="На главное меню">← Меню</a>
   <nav class="tab tab-left">
     <a href="#income" id="navIncome" class="tab-link">Финансы</a>
   </nav>
-  <a href="#finance" class="brand" id="brandLink" title="На главный экран">Wishlist</a>
+  <a href="#finance" class="brand" id="brandLink" title="На главный экран вишлиста">Wishlist</a>
   <nav class="tab tab-right">
     <a href="#assets" id="navAssets" class="tab-link">Ассеты</a>
   </nav>
 </header>
 
 <main>
+  <!-- ================= LANDING (ГЛАВНОЕ МЕНЮ) ================= -->
+  <section id="view-home" class="view hidden">
+    <div class="landing">
+      <div class="landing-title">Budget</div>
+      <div class="landing-sub">Система бюджетирования</div>
+      <div class="landing-buttons">
+        <a class="landing-btn landing-btn-budget" href="#budget">Бюджет</a>
+        <a class="landing-btn landing-btn-wishlist" href="#finance">Вишлист</a>
+      </div>
+    </div>
+  </section>
+
   <!-- ================= FINANCE VIEW ================= -->
   <section id="view-finance" class="view">
     <div class="cards-row">
@@ -179,6 +192,169 @@
     </div>
   </section>
 
+  <!-- ================= BUDGET VIEW ================= -->
+  <section id="view-budget" class="view hidden">
+    <div class="budget-head">
+      <a href="#home" class="back-link">← Меню</a>
+      <button type="button" class="budget-head-title" id="budgetHomeBtn" title="Главная страница транзакций">Бюджет</button>
+      <select class="budget-year-select" id="budgetYearSel" title="Год бюджета"></select>
+      <nav class="budget-tabs">
+        <button type="button" class="budget-tab" data-tab="cards">Карты</button>
+        <button type="button" class="budget-tab" data-tab="cash">Наличные</button>
+        <button type="button" class="budget-tab" data-tab="deposits">Вклады</button>
+        <button type="button" class="budget-tab" data-tab="credit">Кредитки</button>
+        <button type="button" class="budget-tab" data-tab="inv">Инвестиции</button>
+      </nav>
+    </div>
+    <div class="budget-body" id="budgetBody">
+      <div class="budget-sticky" id="budgetStickyMain">
+        <div class="budget-summary">
+          <div class="bcard bcard-total"><div class="bcard-label">Всего</div><div class="bcard-value" id="bTotal">—</div><div class="bcard-delta" id="bTotalDelta"></div></div>
+          <div class="bcard"><div class="bcard-label">Карты</div><div class="bcard-value" id="bCards">—</div></div>
+          <div class="bcard"><div class="bcard-label">Вклады</div><div class="bcard-value" id="bDeposits">—</div></div>
+          <div class="bcard"><div class="bcard-label">Инвестиции</div><div class="bcard-value" id="bInvNow">—</div></div>
+        </div>
+      </div>
+      <div class="budget-sticky hidden" id="budgetStickyInv">
+        <div class="budget-summary">
+          <div class="bcard"><div class="bcard-label">Инвестиции на начало года</div><div class="bcard-value" id="bInvYearStart">—</div></div>
+          <div class="bcard bcard-total"><div class="bcard-label">Инвестиции сейчас</div><div class="bcard-value" id="bInvCur">—</div></div>
+        </div>
+      </div>
+      <div id="budgetMainView">
+      <form class="budget-form" id="budgetForm" autocomplete="off" onsubmit="return false">
+        <label class="budget-field"><span>Дата</span><input type="date" id="btDate"></label>
+        <label class="budget-field"><span>Категория</span><select id="btCategory"></select></label>
+        <label class="budget-field"><span>Средство</span><select id="btMethod"></select></label>
+        <label class="budget-field"><span>Банк</span><select id="btBank"></select></label>
+        <label class="budget-field"><span>Сумма</span><input type="text" id="btAmount" placeholder="0.00" inputmode="decimal"></label>
+        <label class="budget-field"><span>Тип</span>
+          <select id="btType">
+            <option value="трата">трата</option>
+            <option value="доход">доход</option>
+            <option value="перевод">перевод</option>
+          </select>
+        </label>
+        <label class="budget-field budget-field-wide"><span>Комментарий</span><input type="text" id="btComment" placeholder="Необязательно"></label>
+        <button type="submit" class="btn btn-primary budget-add" id="btAdd">Добавить</button>
+      </form>
+      <div class="table-wrap budget-table-wrap">
+        <table class="ledger budget-table">
+          <thead>
+            <tr>
+              <th>Дата</th><th>Месяц</th><th>Категория</th><th>Средство</th><th>Сумма</th><th>Тип</th><th>Комментарий</th><th class="budget-col-del"></th>
+            </tr>
+          </thead>
+          <tbody id="budgetRows"></tbody>
+        </table>
+      </div>
+      </div>
+      <div id="budgetCardsView" class="hidden">
+        <div class="acct-grid">
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCardsBal">—</div></div>
+          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCardsInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="cards">Изменить</button></div>
+        </div>
+        <div class="bank-breakdown">
+          <h3>Детализация по банкам</h3>
+          <div class="bank-sum-note" id="bankSumNote"></div>
+          <form class="budget-form bank-add-form" id="bankAddForm" autocomplete="off" onsubmit="return false">
+            <label class="budget-field"><span>Банк</span><input type="text" id="bkName" placeholder="Например: Сбер" autocomplete="off"></label>
+            <label class="budget-field"><span>Начальный остаток на начало года</span><input type="text" id="bkInitial" placeholder="0.00" inputmode="decimal"></label>
+            <button type="submit" class="btn btn-primary budget-add">Добавить банк</button>
+          </form>
+          <div class="table-wrap budget-table-wrap">
+            <table class="ledger budget-table">
+              <thead><tr><th>Банк</th><th>Начало года</th><th>Сейчас</th><th class="budget-col-del"></th></tr></thead>
+              <tbody id="bankRows"></tbody>
+              <tfoot><tr><td>Итого</td><td id="bankTotInit">—</td><td id="bankTotCur">—</td><td></td></tr></tfoot>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div id="budgetCashView" class="hidden">
+        <div class="acct-grid">
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCashBal">—</div></div>
+          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCashInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="cash">Изменить</button></div>
+        </div>
+      </div>
+      <div id="budgetDepositsView" class="hidden">
+        <div class="acct-grid">
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accDepBal">—</div></div>
+          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accDepInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="deposits">Изменить</button></div>
+        </div>
+      </div>
+      <div id="budgetCreditView" class="hidden">
+        <div class="acct-grid">
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCreditBal">—</div></div>
+          <div class="bcard"><div class="bcard-label">Кредитный лимит</div><div class="bcard-value" id="accCreditLimit">—</div></div>
+          <div class="bcard"><div class="bcard-label">Долг</div><div class="bcard-value" id="accCreditDebt">—</div></div>
+          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCreditInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="credit">Изменить</button></div>
+        </div>
+      </div>
+      <div id="budgetInvView" class="hidden">
+        <div class="inv-init-row"><button type="button" class="btn acct-edit-btn" data-initedit="inv">✎ Изменить начальные остатки инвестиций</button></div>
+        <div class="budget-inv-layout">
+          <div class="budget-inv-main">
+            <form class="budget-form" id="bioForm" autocomplete="off" onsubmit="return false">
+              <label class="budget-field"><span>Дата</span><input type="date" id="bioDate"></label>
+              <label class="budget-field"><span>Брокер</span>
+                <select id="bioBroker">
+                  <option value="" disabled selected>Выберите…</option>
+                  <option value="Сбер">Сбер</option>
+                  <option value="Т-Инвестиции">Т-Инвестиции</option>
+                  <option value="Альфа-Инвестиции">Альфа-Инвестиции</option>
+                </select>
+              </label>
+              <label class="budget-field"><span>Тип</span>
+                <select id="bioKind">
+                  <option value="покупка">покупка</option>
+                  <option value="продажа">продажа</option>
+                  <option value="купон">купон</option>
+                  <option value="дивиденды">дивиденды</option>
+                </select>
+              </label>
+              <label class="budget-field"><span>Сумма</span><input type="text" id="bioAmount" placeholder="0.00" inputmode="decimal"></label>
+              <label class="budget-field budget-field-wide"><span>Комментарий</span><input type="text" id="bioComment" placeholder="Необязательно"></label>
+              <button type="submit" class="btn btn-primary budget-add">Добавить</button>
+            </form>
+            <div class="table-wrap budget-table-wrap">
+              <table class="ledger budget-table">
+                <thead>
+                  <tr><th>Дата</th><th>Брокер</th><th>Тип</th><th>Сумма</th><th>Комментарий</th><th class="budget-col-del"></th></tr>
+                </thead>
+                <tbody id="bioRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <aside class="budget-inv-side">
+            <h3 class="inv-side-title">Позиции — изначальные остатки</h3>
+            <form class="bpos-form" id="bposForm" autocomplete="off" onsubmit="return false">
+              <label>Тип
+                <select id="bpKind">
+                  <option value="stock">акция</option>
+                  <option value="bond">облигация</option>
+                  <option value="currency">валюта</option>
+                </select>
+              </label>
+              <div class="bp-sec-wrap">
+                <label>Тикер или название
+                  <input type="text" id="bpSec" placeholder="SBER или Сбербанк" autocomplete="off">
+                </label>
+                <div id="bpSuggest" class="bp-suggest hidden"></div>
+              </div>
+              <label>Количество <input type="text" id="bpQty" placeholder="Например: 10" inputmode="decimal"></label>
+              <label id="bpFaceWrap" class="hidden">Номинал, ₽ <input type="text" id="bpFace" value="1000" inputmode="decimal"></label>
+              <label>Цена покупки, ₽ (необязательно) <input type="text" id="bpCost" placeholder="Если известна" inputmode="decimal"></label>
+              <button type="submit" class="btn btn-primary" id="bpAdd">Добавить позицию</button>
+            </form>
+            <div id="posList"></div>
+            <button class="btn inv-refresh" id="posRefresh">🔄 Обновить цены МосБиржи</button>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <footer class="data-footer">
     <span class="backup-status" id="backupStatus" title="Копия db.json в выбранной папке обновляется автоматически после каждого изменения базы"></span>
     <button class="btn" id="exportBtn" title="Скачать JSON-копию всех данных">💾 Скачать резервную копию</button>
@@ -192,6 +368,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=52"></script>
+<script src="js/app.js?v=65"></script>
 </body>
 </html>

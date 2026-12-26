@@ -17,6 +17,8 @@ const EMOJIS_INCOME  = ['💰','💵','💼','📈','🏦','💳','🪙','🧾',
 const MIN_YEAR = 2027;
 
 const fmtMoney = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n)) + ' ₽';
+const fmtUnit = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(n);
+const fmtRate = n => new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(n);
 const fmtPlain = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n));
 
 function parseNum(str) {
@@ -89,8 +91,14 @@ let state = defaultState();
 /* Основное хранилище — серверная база в томе контейнера (API в serve.py, файл db.json).
    localStorage остаётся зеркальной копией; при первом запуске старые браузерные
    данные мигрируют на сервер. */
-const API_DB = 'api/db', API_STATE = 'api/state', API_ASSETS = 'api/assets';
+const API_DB = 'api/db', API_STATE = 'api/state', API_ASSETS = 'api/assets', API_BUDGET = 'api/budget';
+const API_MOEX_SEC = 'api/moex/sec', API_MOEX_SEARCH = 'api/moex/search', API_MOEX_FX = 'api/moex/fx';
 let serverOnline = true;
+
+/* Цены МосБиржи/ЦБ (через серверный прокси; хранятся только в памяти сессии) */
+let moexPrices = {};   /* secid -> {secid,name,kind,last,prevprice,facevalue} */
+let moexFx = {};       /* код валюты -> {value,nominal,prev} (ЦБ РФ) */
+let budgetTab = 'main';
 
 async function apiPut(url, obj) {
   try {
@@ -108,13 +116,33 @@ async function apiPut(url, obj) {
   }
 }
 
-const scheduleDbSave = debounce(() => { apiPut(API_STATE, { state, skipped: getSkipped() }); }, 200);
+/* db.json хранит только вишлист: бюджет исключается и живёт в отдельной базе budget.json */
+const dbStateSnapshot = () => { const { budget, ...rest } = state; return rest; };
+const scheduleDbSave = debounce(() => { apiPut(API_STATE, { state: dbStateSnapshot(), skipped: getSkipped() }); }, 200);
 const scheduleAssetsSave = debounce(() => { apiPut(API_ASSETS, { assets: ASSETS }); }, 200);
 
 function saveState() {
   try { localStorage.setItem(LS_STATE, JSON.stringify(state)); }
   catch (e) { console.warn('localStorage mirror failed', e); }
   scheduleDbSave();
+}
+
+/* Бюджет хранится в отдельной от db.json базе: серверный budget.json + зеркало
+   в localStorage. apiPut сам обновляет автокопию в папке бэкапа. */
+function saveBudget() {
+  try { localStorage.setItem(LS_STATE, JSON.stringify(state)); }
+  catch (e) { console.warn('localStorage mirror failed', e); }
+  const b = getBudget();
+  apiPut(API_BUDGET, { initial: b.initial, transactions: b.transactions, investments: b.investments, cardBanks: b.cardBanks, year: b.year });
+}
+async function loadBudgetFromServer() {
+  try {
+    const res = await fetch(API_BUDGET, { cache: 'no-store' });
+    if (!res.ok) return false;
+    const db = await res.json();
+    if (db && (db.initial || Array.isArray(db.transactions))) { state.budget = db; return true; }
+  } catch (e) { console.warn('база бюджета недоступна, беру локальную', e); }
+  return false;
 }
 
 /* Загрузка: сначала серверная база; если она пуста — миграция из старого браузерного хранилища */
@@ -131,6 +159,12 @@ async function loadPersisted() {
           localStorage.setItem(LS_SKIPPED, JSON.stringify(db.skipped));
         }
         Object.keys(state.years).forEach(y => (state.years[y] || []).forEach(normalizeMonth));
+        /* бюджет — отдельная база budget.json; если он ещё лежит внутри db.json, мигрируем его */
+        const oldBudget = state.budget;
+        const loaded = await loadBudgetFromServer();
+        if (!loaded && oldBudget && typeof oldBudget === 'object') {
+          await apiPut(API_BUDGET, { initial: oldBudget.initial || {}, transactions: Array.isArray(oldBudget.transactions) ? oldBudget.transactions : [] });
+        }
         return;
       }
     }
@@ -146,8 +180,13 @@ async function loadPersisted() {
     ASSETS.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
   } catch (e) { ASSETS = []; }
   Object.keys(state.years).forEach(y => (state.years[y] || []).forEach(normalizeMonth));
-  /* одно разовое сохранение браузерных данных на сервер */
-  await apiPut(API_DB, { state, skipped: getSkipped(), assets: ASSETS });
+  /* одно разовое сохранение браузерных данных на сервер (бюджет — в отдельную базу) */
+  await apiPut(API_DB, { state: dbStateSnapshot(), skipped: getSkipped(), assets: ASSETS });
+  const hadServerBudget = await loadBudgetFromServer();
+  if (!hadServerBudget) {
+    const fb = getBudget();
+    await apiPut(API_BUDGET, { initial: fb.initial, transactions: fb.transactions });
+  }
 }
 
 function getSkipped() {
@@ -1313,6 +1352,485 @@ function renderPageByView() {
   renderIncomeYearUI();
   if (currentView === 'assets') { renderPending('expense'); renderSavedGrid('expense'); renderEmojiGrid('expense'); }
   if (currentView === 'income') { renderPending('income'); renderSavedGrid('income'); renderEmojiGrid('income'); }
+  if (currentView === 'budget') renderBudgetPage();
+}
+
+/* ---------------- бюджет (логика из Example.xlsx) ----------------
+   Стартовые остатки берём из строки 2 таблицы; балансы считаем нарастающим
+   итогом по формулам Excel (Карты/Наличные/Вклады/Инвестиции/Кредитка). */
+const BUDGET_SEED = { cards:53496.08, cash:7680, deposits:109148.6, invDeposited:0, invNow:0, creditCard:248100, creditLimit:300000 };
+const BUDGET_METHODS = ['Карта','Наличные','Вклад','Брокер','Кредитная карта','Карта-вклад','Вклад-карта','Карта-нал','Нал-карта','Карта-брокер','Карта-кредитка','Вклад-брокер'];
+/* Категории — только из списка (взяты из вашей таблицы), вводить свою нельзя */
+const BUDGET_CATEGORIES = ['Продукты','ЖКХ','Интернет','Рестораны','Транспорт','Путешествие','Подписки','Зарплата','Вклад'];
+/* Знак суммы для расчёта балансов: перевод (Средство «X-Y» или тип «перевод») — положительная величина;
+   иначе тип «доход» → плюс, «трата» → минус. */
+function effAmount(t){ const a=Math.abs(+t.amount||0), m=t.method||''; if(m.indexOf('-')!==-1||t.type==='перевод')return a; return t.type==='доход'?a:-a; }
+function getBudget() {
+  if (!state.budget) state.budget = { transactions:[] };
+  if (!state.budget.initial) state.budget.initial = {};
+  Object.keys(BUDGET_SEED).forEach(k => { if (state.budget.initial[k] == null) state.budget.initial[k] = BUDGET_SEED[k]; });
+  if (!Array.isArray(state.budget.transactions)) state.budget.transactions = [];
+  if (!Array.isArray(state.budget.cardBanks)) state.budget.cardBanks = [];
+  if (!state.budget.investments) state.budget.investments = { positions:[], operations:[] };
+  if (!Array.isArray(state.budget.investments.positions)) state.budget.investments.positions = [];
+  if (!Array.isArray(state.budget.investments.operations)) state.budget.investments.operations = [];
+  if (state.budget.year == null) state.budget.year = new Date().getFullYear() + 1;
+  return state.budget;
+}
+function calcCards(m,a,p){ if(m==='Карта-вклад'||m==='Карта-нал'||m==='Карта-брокер')return p-a; if(m==='Вклад-карта'||m==='Нал-карта'||m==='Карта-кредитка')return p+a; if(m==='Карта')return p+a; return p; }
+function calcCash(m,a,p){ if(m==='Карта-нал')return p+a; if(m==='Нал-карта')return p-a; if(m==='Наличные')return p+a; return p; }
+function calcDeposits(m,a,p){ if(m==='Карта-вклад'||m==='Вклад')return p+a; if(m==='Вклад-карта'||m==='Вклад-брокер')return p-a; return p; }
+function calcInvDep(m,a,p){ return (m==='Вклад-брокер'||m==='Карта-брокер'||m==='Брокер')?p+a:p; }
+function calcCredit(m,a,p){ if(m==='Карта-кредитка')return p-a; if(m==='Кредитная карта')return p+a; return p; }
+function budgetDerived(cards,cash,dep,invN,invD,cred,limit){ const debt=limit-cred; return { debt, liquid:cards+cash, total:cards+cash+dep-debt+(invN===0?invD:invN) }; }
+function monthName(s){ if(!s)return''; const d=new Date(s); return isNaN(d.getTime())?'':MONTHS[d.getMonth()]; }
+function budgetYear(){ const y=parseInt(getBudget().year,10); return (y>=2000&&y<=2100)?y:new Date().getFullYear()+1; }
+function budgetYears(){
+  const now=new Date().getFullYear();
+  const ys=new Set([now, now+1, budgetYear()]);
+  getBudget().transactions.forEach(t=>{ const y=parseInt(String(t.date||'').slice(0,4),10); if(y>=2000&&y<=2100) ys.add(y); });
+  return [...ys].sort((a,b)=>a-b);
+}
+function renderBudgetYearSel(){
+  const sel=$('#budgetYearSel'); if(!sel) return;
+  const cur=budgetYear();
+  sel.innerHTML=budgetYears().map(y=>`<option value="${y}"${y===cur?' selected':''}>${y}</option>`).join('');
+}
+/* состояние на начало выбранного года: начальные остатки + транзакции строго до него */
+function budgetStartOfYear(year){
+  const b=getBudget(), init=b.initial;
+  let cards=+init.cards||0, cash=+init.cash||0, dep=+init.deposits||0, invD=+init.invDeposited||0, invN=+init.invNow||0, cred=+init.creditCard||0;
+  const list=b.transactions.slice().sort((x,y)=>String(x.date||'').localeCompare(String(y.date||'')));
+  for(const t of list){
+    const y=parseInt(String(t.date||'').slice(0,4),10);
+    if(y>=year) break;
+    const m=t.method||'', a=effAmount(t);
+    cards=calcCards(m,a,cards); cash=calcCash(m,a,cash); dep=calcDeposits(m,a,dep); invD=calcInvDep(m,a,invD); cred=calcCredit(m,a,cred);
+  }
+  return { cards, cash, deposits:dep, invDeposited:invD, invNow:invN, creditCard:cred };
+}
+/* Балансы считаются нарастающим итогом по всем транзакциям до конца выбранного года;
+   таблица показывает только транзакции выбранного года (от свежих к старым) */
+function computeBudget(){
+  const b=getBudget(), init=b.initial, limit=init.creditLimit!=null?init.creditLimit:300000;
+  const year=budgetYear();
+  let cards=+init.cards||0, cash=+init.cash||0, dep=+init.deposits||0, invD=+init.invDeposited||0, invN=+init.invNow||0, cred=+init.creditCard||0;
+  const rows=[];
+  const list=b.transactions.slice().sort((x,y)=>String(x.date||'').localeCompare(String(y.date||'')));
+  for(const t of list){
+    const y=parseInt(String(t.date||'').slice(0,4),10);
+    if(y>year) break; /* транзакции после выбранного года на его балансы не влияют */
+    const m=t.method||'', a=effAmount(t);
+    cards=calcCards(m,a,cards); cash=calcCash(m,a,cash); dep=calcDeposits(m,a,dep); invD=calcInvDep(m,a,invD); cred=calcCredit(m,a,cred);
+    if(y===year){
+      const d=budgetDerived(cards,cash,dep,invN,invD,cred,limit);
+      rows.push(Object.assign({},t,{month:monthName(t.date),cards,cash,deposits:dep,invDeposited:invD,invNow:invN,creditCard:cred,debt:d.debt,liquid:d.liquid,total:d.total}));
+    }
+  }
+  rows.reverse(); /* порядок отображения: от самых свежих дат к старым */
+  return { rows, end:{ cards, cash, deposits:dep, invDeposited:invD, invNow:invN, creditCard:cred } };
+}
+function renderBudgetPage(){
+  renderBudgetYearSel();
+  updateBudgetSummary();
+  renderBudgetRows();
+  renderBudgetAccounts();
+  renderBankOptions();
+  renderBudgetInv();
+  const inv=getBudget().investments;
+  const needPrices=inv.positions.some(p=>p.kind!=='currency'? !moexPrices[p.secid] : !Object.keys(moexFx).length);
+  if(needPrices) ensureMoexPrices().then(()=>{ updateBudgetSummary(); renderBudgetInv(); });
+}
+function updateBudgetSummary(){
+  const b=getBudget(), init=b.initial, limit=init.creditLimit!=null?init.creditLimit:300000;
+  const end=computeBudget().end; /* балансы на конец выбранного года (с переносом из прошлых лет) */
+  const invN=invNowLive(); /* «Инвестиции сейчас» — рыночная стоимость позиций (МосБиржа/ЦБ); без позиций — начальный остаток */
+  const d=budgetDerived(end.cards,end.cash,end.deposits,invN,end.invDeposited,end.creditCard,limit);
+  const money=(id,v)=>{const el=$('#'+id); if(el)el.textContent=fmtMoney(v);};
+  money('bTotal',d.total);
+  money('bCards',end.cards); money('bDeposits',end.deposits); money('bInvNow',invN);
+  money('bInvYearStart',+init.invDeposited||0); money('bInvCur',invN);
+  /* мелкая строка под «Всего»: на сколько рублей и процентов изменился баланс с начала выбранного года */
+  const st=budgetStartOfYear(budgetYear());
+  const baseTotal=budgetDerived(st.cards,st.cash,st.deposits,st.invNow,st.invDeposited,st.creditCard,limit).total;
+  const deltaEl=$('#bTotalDelta');
+  if(deltaEl){
+    const diff=d.total-baseTotal;
+    if(Math.abs(diff)<0.5){ deltaEl.textContent='без изменений'; deltaEl.className='bcard-delta flat'; }
+    else {
+      const pct=baseTotal!==0?(diff/Math.abs(baseTotal)*100):null;
+      const sign=diff>0?'+':'−';
+      deltaEl.textContent=(diff>0?'↑ ':'↓ ')+sign+fmtMoney(Math.abs(diff))+(pct!=null?' ('+sign+fmtUnit(Math.abs(pct))+'%)':'');
+      deltaEl.className='bcard-delta '+(diff>0?'up':'down');
+    }
+  }
+}
+function renderBudgetAccounts(){
+  const end=computeBudget().end, init=getBudget().initial;
+  const limit=init.creditLimit!=null?+init.creditLimit:300000;
+  const set=(id,v)=>{const el=$('#'+id); if(el)el.textContent=v;};
+  set('accCardsBal',fmtMoney(end.cards)); set('accCardsInit',fmtMoney(+init.cards||0));
+  set('accCashBal',fmtMoney(end.cash)); set('accCashInit',fmtMoney(+init.cash||0));
+  set('accDepBal',fmtMoney(end.deposits)); set('accDepInit',fmtMoney(+init.deposits||0));
+  set('accCreditBal',fmtMoney(end.creditCard)); set('accCreditLimit',fmtMoney(limit)); set('accCreditDebt',fmtMoney(limit-end.creditCard)); set('accCreditInit',fmtMoney(+init.creditCard||0));
+  renderCardBanks();
+}
+/* Детализация «Карт» по банкам: начальный остаток задаётся вручную (через подтверждение),
+   «сейчас» считается автоматически из транзакций с этим банком (те же формулы, что и для итога) */
+function renderCardBanks(){
+  const b=getBudget(), init=b.initial, year=budgetYear();
+  const tbody=$('#bankRows'); if(!tbody) return;
+  const names=new Set(b.cardBanks.map(x=>x.name));
+  const sumInit=b.cardBanks.reduce((s,x)=>s+(+x.initial||0),0);
+  let sumCur=0;
+  const rows=b.cardBanks.map(bk=>{
+    let cur=+bk.initial||0;
+    b.transactions.forEach(t=>{
+      if((t.bank||'')===bk.name){
+        const y=parseInt(String(t.date||'').slice(0,4),10);
+        if(y<=year) cur+=calcCards(t.method||'', effAmount(t), 0);
+      }
+    });
+    sumCur+=cur;
+    return `<tr>
+      <td>${esc(bk.name)}</td>
+      <td>${fmtMoney(+bk.initial||0)} <button type="button" class="icon-btn" data-bankedit="${esc(bk.name)}" title="Изменить начальный остаток">✎</button></td>
+      <td>${fmtMoney(cur)}</td>
+      <td><button type="button" class="icon-btn" data-bankdel="${esc(bk.name)}" title="Удалить банк">✕</button></td>
+    </tr>`;
+  });
+  /* транзакции без банка или с удалённым банком — «остаток», чтобы сумма сходилась с итогом «Карт» */
+  let rest=0, hasRest=false;
+  b.transactions.forEach(t=>{
+    if(!names.has(t.bank||'')){
+      hasRest=true;
+      const y=parseInt(String(t.date||'').slice(0,4),10);
+      if(y<=year) rest+=calcCards(t.method||'', effAmount(t), 0);
+    }
+  });
+  if(hasRest){ rows.push(`<tr><td class="muted">без банка</td><td class="muted">—</td><td>${fmtMoney(rest)}</td><td></td></tr>`); sumCur+=rest; }
+  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="4" class="muted" style="text-align:center;padding:14px">Банков пока нет — добавьте первый в форме ниже</td></tr>';
+  tbody.querySelectorAll('[data-bankedit]').forEach(btn=>btn.addEventListener('click',()=>editBankInitial(btn.getAttribute('data-bankedit'))));
+  tbody.querySelectorAll('[data-bankdel]').forEach(btn=>btn.addEventListener('click',()=>deleteBank(btn.getAttribute('data-bankdel'))));
+  const ti=$('#bankTotInit'), tc=$('#bankTotCur');
+  if(ti) ti.textContent=fmtMoney(sumInit);
+  if(tc) tc.textContent=fmtMoney(sumCur);
+  const note=$('#bankSumNote');
+  if(note){
+    const ok=Math.abs(sumInit-(+init.cards||0))<0.01;
+    note.textContent='Сумма начальных по банкам: '+fmtMoney(sumInit)+' · общий начальный остаток «Карты»: '+fmtMoney(+init.cards||0)+(ok?'':' — не совпадает, скорректируйте начальные остатки банков');
+    note.className='bank-sum-note'+(ok?'':' warn');
+  }
+}
+function renderBankOptions(){
+  const sel=$('#btBank'); if(!sel) return;
+  const cur=sel.value;
+  const banks=getBudget().cardBanks;
+  sel.innerHTML='<option value="">без банка</option>'+banks.map(x=>`<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('');
+  sel.value = banks.some(x=>x.name===cur) ? cur : '';
+}
+function addBank(){
+  const name=($('#bkName')?$('#bkName').value:'').trim();
+  const initial=parseFloat(String($('#bkInitial')?$('#bkInitial').value:'').replace(',','.'));
+  if(!name){ toast('Укажите название банка','err'); return; }
+  const b=getBudget();
+  if(b.cardBanks.some(x=>x.name===name)){ toast('Такой банк уже есть в списке','err'); return; }
+  b.cardBanks.push({ name, initial: isNaN(initial)?0:initial });
+  saveBudget();
+  if($('#bkName'))$('#bkName').value='';
+  if($('#bkInitial'))$('#bkInitial').value='';
+  renderBudgetPage();
+  toast('Банк добавлен','ok');
+}
+function deleteBank(name){
+  const b=getBudget();
+  b.cardBanks=b.cardBanks.filter(x=>x.name!==name);
+  saveBudget();
+  renderBudgetPage();
+  toast('Банк удалён — его транзакции перешли в «без банка»','ok');
+}
+function editBankInitial(name){
+  const bank=getBudget().cardBanks.find(x=>x.name===name); if(!bank) return;
+  const ov=document.createElement('div');
+  ov.className='modal-overlay';
+  ov.innerHTML=`
+    <div class="modal-box">
+      <h3>Начальный остаток — ${esc(name)}</h3>
+      <label class="init-edit-label">На начало года<input type="text" id="bkInitInput" inputmode="decimal" autocomplete="off" value="${bank.initial!=null?bank.initial:0}"></label>
+      <div class="modal-actions">
+        <button class="btn" id="bkCancel">Отмена</button>
+        <button class="btn btn-primary" id="bkOk">Сохранить</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  const inp=$('#bkInitInput',ov);
+  liveMoneyFormat(inp);
+  inp.addEventListener('input',()=>liveMoneyFormat(inp));
+  inp.addEventListener('keydown',e=>{ if(e.key==='Enter') $('#bkOk',ov).click(); });
+  inp.focus(); inp.select();
+  $('#bkCancel',ov).onclick=()=>ov.remove();
+  $('#bkOk',ov).onclick=()=>{
+    const nv=parseNum(inp.value), old=bank.initial!=null?+bank.initial:0;
+    ov.remove();
+    if(nv===old) return;
+    confirmChangesModal([{ label:name, from:old, to:nv }], cs=>{ bank.initial=cs[0].to; }, 'Начальный остаток обновлён');
+  };
+  ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
+}
+function renderBudgetRows(){
+  const rows=computeBudget().rows;
+  const tbody=$('#budgetRows');
+  if(tbody){
+    tbody.innerHTML = rows.length ? rows.map(r=>{
+      const amt=Math.abs(+r.amount||0);
+      const cls=r.type==='доход'?'b-pos':(r.type==='трата'?'b-neg':'');
+      const sign=r.type==='доход'?'+':(r.type==='трата'?'−':'');
+      return `<tr>
+        <td>${esc(r.date||'')}</td><td>${esc(r.month||'')}</td><td>${esc(r.category||'')}</td><td>${esc(r.method||'')}</td>
+        <td class="${cls}">${sign}${fmtMoney(amt)}</td><td>${esc(r.type||'')}</td><td>${esc(r.comment||'')}</td>
+        <td><button class="icon-btn b-del" data-del="${esc(r.id||'')}" title="Удалить">✕</button></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">Пока нет записей — добавьте первую в форме выше.</td></tr>';
+    tbody.querySelectorAll('[data-del]').forEach(btn=>btn.addEventListener('click',()=>deleteBudgetTransaction(btn.getAttribute('data-del'))));
+  }
+}
+function renderBudgetInv(){
+  const inv=getBudget().investments;
+  const tbody=$('#bioRows');
+  if(tbody){
+    const rows=inv.operations.slice().sort((x,y)=>String(x.date||'').localeCompare(String(y.date||''))).reverse();
+    tbody.innerHTML = rows.length ? rows.map(o=>{
+      const isBuy=o.kind==='покупка';
+      return `<tr>
+        <td>${esc(o.date||'')}</td><td>${esc(o.broker||'')}</td><td>${esc(o.kind||'')}</td>
+        <td class="${isBuy?'b-neg':'b-pos'}">${isBuy?'−':'+'}${fmtMoney(Math.abs(+o.amount||0))}</td>
+        <td>${esc(o.comment||'')}</td>
+        <td><button class="icon-btn" data-bdel="${esc(o.id||'')}" title="Удалить">✕</button></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px">Пока нет операций — добавьте первую в форме выше.</td></tr>';
+    tbody.querySelectorAll('[data-bdel]').forEach(btn=>btn.addEventListener('click',()=>deleteBudgetOperation(btn.getAttribute('data-bdel'))));
+  }
+  const pl=$('#posList');
+  if(pl){
+    const ps=inv.positions;
+    pl.innerHTML = ps.length ? ps.map(p=>{
+      const up=posUnitPrice(p);
+      const priceStr = up==null ? 'цена —' : (p.kind==='currency' ? fmtRate(up)+' ₽/ед' : fmtUnit(up)+' ₽');
+      const kindLabel = p.kind==='stock'?'акция':(p.kind==='bond'?'облигация':'валюта');
+      const qtyStr = p.kind==='currency' ? fmtUnit(p.qty) : fmtUnit(p.qty)+' шт';
+      return `<div class="pos-item">
+        <div><div class="pos-name">${esc(p.name||p.secid)} <span class="muted">(${esc(p.secid)})</span></div>
+        <div class="pos-meta">${kindLabel} · ${qtyStr} · ${priceStr}${p.kind==='bond'?' · номинал '+fmtMoney(p.facevalue||1000):''}</div></div>
+        <div class="pos-val">${fmtMoney(posValue(p))}<div><button class="icon-btn" data-pdel="${esc(p.id||'')}" title="Удалить">✕</button></div></div>
+      </div>`;
+    }).join('') : '<div class="rail-empty">Пока нет позиций — добавьте акцию, облигацию или валюту в форме выше.</div>';
+    pl.querySelectorAll('[data-pdel]').forEach(btn=>btn.addEventListener('click',()=>deletePosition(btn.getAttribute('data-pdel'))));
+  }
+}
+function addBudgetTransaction(){
+  const g=id=>$(id)?$(id).value:'';
+  const date=g('#btDate'), category=g('#btCategory'), method=g('#btMethod'), bank=g('#btBank'), amountStr=g('#btAmount'), type=g('#btType')||'трата', comment=g('#btComment');
+  if(!date){ toast('Укажите дату','err'); return; }
+  if(!category){ toast('Выберите категорию','err'); return; }
+  const a=parseFloat(String(amountStr).replace(',','.'));
+  if(!a||isNaN(a)||a===0){ toast('Укажите сумму','err'); return; }
+  if(!method){ toast('Укажите средство','err'); return; }
+  const b=getBudget();
+  b.transactions.push({ id:uid(), date, category:category.trim(), method, bank, amount:Math.abs(a), type, comment:comment.trim() });
+  saveBudget();
+  renderBudgetPage();
+  ['#btCategory','#btAmount','#btComment'].forEach(s=>{ if($(s))$(s).value=''; });
+  toast('Запись добавлена','ok');
+}
+function deleteBudgetTransaction(id){
+  const b=getBudget();
+  b.transactions=b.transactions.filter(t=>t.id!==id);
+  saveBudget();
+  renderBudgetPage();
+}
+
+/* ---- Инвестиции: операции брокеров + позиции по ценам МосБиржи/ЦБ ---- */
+function posUnitPrice(p){
+  if(p.kind==='currency'){ const f=moexFx[p.secid]; return (f&&f.value)?f.value/(f.nominal||1):null; }
+  const pr=moexPrices[p.secid]; return (pr&&pr.last!=null)?pr.last:null;
+}
+function posValue(p){
+  const up=posUnitPrice(p);
+  if(up!=null){
+    if(p.kind==='bond'){ const pr=moexPrices[p.secid]; const fv=(pr&&+pr.facevalue)||+p.facevalue||1000; return p.qty*up/100*fv; }
+    return p.qty*up;
+  }
+  return (p.cost!=null)?p.qty*p.cost:0; /* цены ещё нет — считаем по цене покупки */
+}
+function investmentsTotal(){ return getBudget().investments.positions.reduce((s,p)=>s+posValue(p),0); }
+function invNowLive(){ const b=getBudget(); return b.investments.positions.length?investmentsTotal():(+b.initial.invNow||0); }
+async function ensureMoexPrices(){
+  const inv=getBudget().investments, jobs=[];
+  const secids=[...new Set(inv.positions.filter(p=>p.kind!=='currency').map(p=>p.secid).filter(Boolean))];
+  if(secids.length) jobs.push(fetch(API_MOEX_SEC+'?ids='+encodeURIComponent(secids.join(',')),{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{ if(j&&!j.error) Object.assign(moexPrices,j); }).catch(()=>{}));
+  if(inv.positions.some(p=>p.kind==='currency')) jobs.push(fetch(API_MOEX_FX,{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{ if(j&&!j.error) moexFx=j; }).catch(()=>{}));
+  await Promise.all(jobs);
+}
+function addBudgetOperation(){
+  const g=id=>$(id)?$(id).value:'';
+  const date=g('#bioDate'), broker=g('#bioBroker').trim(), kind=g('#bioKind')||'покупка', amountStr=g('#bioAmount'), comment=g('#bioComment').trim();
+  if(!date){ toast('Укажите дату','err'); return; }
+  if(!broker){ toast('Выберите брокера','err'); return; }
+  const a=parseFloat(String(amountStr).replace(',','.'));
+  if(!a||isNaN(a)||a===0){ toast('Укажите сумму','err'); return; }
+  getBudget().investments.operations.push({ id:uid(), date, broker, kind, amount:Math.abs(a), comment });
+  saveBudget();
+  renderBudgetInv();
+  $('#bioAmount').value=''; $('#bioComment').value='';
+  toast('Операция добавлена','ok');
+}
+function deleteBudgetOperation(id){
+  const inv=getBudget().investments;
+  inv.operations=inv.operations.filter(o=>o.id!==id);
+  saveBudget();
+  renderBudgetInv();
+}
+function addBudgetPosition(){
+  const kind=$('#bpKind')?$('#bpKind').value:'stock';
+  const secid=($('#bpSec')?$('#bpSec').value:'').trim().toUpperCase();
+  const qty=parseFloat(String($('#bpQty')?$('#bpQty').value:'').replace(',','.'));
+  if(!secid){ toast('Укажите тикер или название','err'); return; }
+  if(kind==='currency'){ if(!/^[A-Z]{3}$/.test(secid)){ toast('Код валюты — три буквы, например USD','err'); return; } }
+  else if(!/^[A-Z0-9]{3,12}$/.test(secid)){ toast('Не похоже на тикер МосБиржи','err'); return; }
+  if(!qty||isNaN(qty)||qty<=0){ toast('Укажите количество','err'); return; }
+  const inv=getBudget().investments;
+  const pos={ id:uid(), kind, secid, name:(moexPrices[secid]&&moexPrices[secid].name)||secid, qty };
+  if(kind==='bond') pos.facevalue=parseFloat(String($('#bpFace')?$('#bpFace').value:'').replace(',','.'))||1000;
+  const cost=parseFloat(String($('#bpCost')?$('#bpCost').value:'').replace(',','.'));
+  if(cost>0) pos.cost=cost;
+  inv.positions.push(pos);
+  saveBudget();
+  ['#bpSec','#bpQty','#bpCost'].forEach(s=>{ if($(s))$(s).value=''; });
+  const box=$('#bpSuggest'); if(box){ box.classList.add('hidden'); box.innerHTML=''; }
+  renderBudgetInv(); updateBudgetSummary();
+  ensureMoexPrices().then(()=>{ renderBudgetInv(); updateBudgetSummary(); });
+  toast('Позиция добавлена','ok');
+}
+function deletePosition(id){
+  const inv=getBudget().investments;
+  inv.positions=inv.positions.filter(p=>p.id!==id);
+  saveBudget();
+  renderBudgetInv(); updateBudgetSummary();
+}
+function setBudgetTab(t){
+  budgetTab=t;
+  $$('.budget-tab[data-tab]').forEach(b=>b.classList.toggle('active', b.getAttribute('data-tab')===t));
+  const sm=$('#budgetStickyMain'), si=$('#budgetStickyInv');
+  if(sm) sm.classList.toggle('hidden', t!=='main');
+  if(si) si.classList.toggle('hidden', t!=='inv');
+  [['#budgetMainView','main'],['#budgetCardsView','cards'],['#budgetCashView','cash'],['#budgetDepositsView','deposits'],['#budgetCreditView','credit'],['#budgetInvView','inv']]
+    .forEach(([sel,key])=>{ const el=$(sel); if(el) el.classList.toggle('hidden', t!==key); });
+  if(t==='inv'){
+    renderBudgetInv();
+    ensureMoexPrices().then(()=>{ renderBudgetInv(); updateBudgetSummary(); });
+  }
+}
+/* поиск бумаги по тикеру/названию (МосБиржа): подсказки под полем ввода */
+let bpSuggestTimer=null;
+function bpShowSuggest(items){
+  const box=$('#bpSuggest'); if(!box) return;
+  if(!items||!items.length){ box.classList.add('hidden'); box.innerHTML=''; return; }
+  box.innerHTML=items.map(it=>`<div class="bp-suggest-item" data-sec="${esc(it.secid||'')}"><b>${esc(it.secid||'')}</b> — ${esc(it.name||'')}</div>`).join('');
+  box.classList.remove('hidden');
+  box.querySelectorAll('[data-sec]').forEach(el=>el.addEventListener('mousedown',e=>{
+    e.preventDefault();
+    const inp=$('#bpSec'); if(inp) inp.value=el.getAttribute('data-sec');
+    box.classList.add('hidden'); box.innerHTML='';
+  }));
+}
+function bpOnInput(){
+  const inp=$('#bpSec'); if(!inp) return;
+  const kind=$('#bpKind')?$('#bpKind').value:'stock';
+  clearTimeout(bpSuggestTimer);
+  const q=inp.value.trim();
+  const box=$('#bpSuggest');
+  if(kind==='currency'||q.length<2){ if(box) box.classList.add('hidden'); return; }
+  bpSuggestTimer=setTimeout(async()=>{
+    try{
+      const res=await fetch(API_MOEX_SEARCH+'?q='+encodeURIComponent(q),{cache:'no-store'});
+      if(!res.ok) return;
+      const items=await res.json();
+      if(Array.isArray(items)) bpShowSuggest(items.filter(it=>it.traded&&!/index|fixing/i.test(it.type||'')).slice(0,8));
+    }catch(e){}
+  },350);
+}
+
+/* Начальные остатки «на начало года» — редактирование с вкладок аккаунтов и вкладки «Инвестиции».
+   Каждое изменение проходит через форму подтверждения, чтобы случайно не изменить. */
+const INIT_EDIT_FIELDS={
+  cards:[{ key:'cards', label:'Карты' }],
+  cash:[{ key:'cash', label:'Наличные' }],
+  deposits:[{ key:'deposits', label:'Вклады' }],
+  credit:[{ key:'creditCard', label:'Кредитная карта' }, { key:'creditLimit', label:'Кредитный лимит' }],
+  inv:[{ key:'invDeposited', label:'Инвестиции вложено' }, { key:'invNow', label:'Инвестиции сейчас' }],
+};
+function openInitialEditModal(fields){
+  if(!fields||!fields.length) return;
+  const init=getBudget().initial;
+  const ov=document.createElement('div');
+  ov.className='modal-overlay';
+  ov.innerHTML=`
+    <div class="modal-box">
+      <h3>Начальный остаток на начало года</h3>
+      ${fields.map(f=>`<label class="init-edit-label">${esc(f.label)}<input type="text" id="ie-${f.key}" inputmode="decimal" autocomplete="off" value="${init[f.key]!=null?init[f.key]:0}"></label>`).join('')}
+      <div class="modal-actions">
+        <button class="btn" id="ieCancel">Отмена</button>
+        <button class="btn btn-primary" id="ieOk">Сохранить</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  fields.forEach(f=>{
+    const inp=$('#ie-'+f.key,ov); if(!inp) return;
+    liveMoneyFormat(inp);
+    inp.addEventListener('input',()=>liveMoneyFormat(inp));
+    inp.addEventListener('keydown',e=>{ if(e.key==='Enter') $('#ieOk',ov).click(); });
+  });
+  const first=ov.querySelector('input'); if(first){ first.focus(); first.select(); }
+  $('#ieCancel',ov).onclick=()=>ov.remove();
+  $('#ieOk',ov).onclick=()=>{
+    const changes=[];
+    fields.forEach(f=>{
+      const inp=$('#ie-'+f.key,ov); if(!inp) return;
+      const nv=parseNum(inp.value), old=init[f.key]!=null?+init[f.key]:0;
+      if(nv!==old) changes.push({ key:f.key, label:f.label, from:old, to:nv });
+    });
+    ov.remove();
+    if(changes.length) confirmBudgetInitChanges(changes);
+  };
+  ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
+}
+function confirmChangesModal(changes, apply, doneMsg){
+  const ov=document.createElement('div');
+  ov.className='modal-overlay';
+  ov.innerHTML=`
+    <div class="modal-box">
+      <h3>Подтвердите изменение</h3>
+      <p class="muted">Проверьте значения:</p>
+      <div class="budget-init-changes">
+        ${changes.map(c=>{ const cls=c.to>c.from?'b-pos':(c.to<c.from?'b-neg':''); return `<div class="budget-init-change"><span>${esc(c.label)}</span><span>${fmtMoney(c.from)} → <b class="${cls}">${fmtMoney(c.to)}</b></span></div>`; }).join('')}
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="biCancel">Отмена</button>
+        <button class="btn btn-primary" id="biOk">Подтвердить</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  $('#biCancel',ov).onclick=()=>ov.remove();
+  $('#biOk',ov).onclick=()=>{
+    apply(changes);
+    saveBudget(); renderBudgetPage();
+    ov.remove();
+    toast(doneMsg||'Изменения сохранены','ok');
+  };
+  ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
+}
+function confirmBudgetInitChanges(changes){
+  confirmChangesModal(changes, cs=>{ const init=getBudget().initial; cs.forEach(c=>{ init[c.key]=c.to; }); }, 'Начальные остатки обновлены');
 }
 
 /* связываем старые чипы без assetId с существующими эмодзи-метками (по типу, эмодзи и сумме) */
@@ -1343,12 +1861,22 @@ function backfillLegacyTagLinks() {
 let currentView = 'finance';
 
 function route() {
-  const map = { '#assets': 'assets', '#income': 'income' };
-  currentView = map[location.hash] || 'finance';
+  const map = { '#assets': 'assets', '#income': 'income', '#budget': 'budget', '#home': 'home', '#finance': 'finance' };
+  currentView = map[location.hash || '#home'] || 'finance';
 
+  $('#view-home').classList.toggle('hidden', currentView !== 'home');
   $('#view-finance').classList.toggle('hidden', currentView !== 'finance');
   $('#view-assets').classList.toggle('hidden', currentView !== 'assets');
   $('#view-income').classList.toggle('hidden', currentView !== 'income');
+  $('#view-budget').classList.toggle('hidden', currentView !== 'budget');
+
+  /* шапка вишлиста (табы + «← Меню») видна только внутри вишлиста */
+  const inWishlist = currentView === 'finance' || currentView === 'assets' || currentView === 'income';
+  const topbar = $('.topbar');
+  if (topbar) topbar.classList.toggle('hidden', !inWishlist);
+  const topbarBack = $('#topbarBack');
+  if (topbarBack) topbarBack.classList.toggle('hidden', !inWishlist);
+
   const navAssets = $('#navAssets'), navIncome = $('#navIncome');
   if (navAssets) navAssets.classList.toggle('active', currentView === 'assets');
   if (navIncome) navIncome.classList.toggle('active', currentView === 'income');
@@ -1396,9 +1924,9 @@ function setBackupStatus(text, kind) {
 }
 
 /* статус с отметкой времени и состава копии */
-function backupStatusText(extra) {
+function backupStatusText() {
   const t = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-  return `🔄 Автокопия: включена — папка «${backupDirName}»${extra ? ' · ' + extra : ''} · обновлено ${t}`;
+  return `🔄 Автокопия: включена — папка «${backupDirName}» · обновлено ${t}`;
 }
 
 /* копия всех фото из серверной папки Assets в подпапку бэкапа.
@@ -1451,25 +1979,44 @@ async function writeBackupPhotos(dir) {
   return n;
 }
 
-/* полная копия в папку: db.json + все фото из Assets */
+/* полная копия в папку: db.json (только вишлист) + budget.json (отдельная база
+   бюджета) + все фото из Assets */
 async function writeFullBackup(dir) {
   const res = await fetch(API_DB, { cache: 'no-store' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
-  const text = JSON.stringify(await res.json(), null, 2);
+  const dbJson = await res.json();
+  /* сначала читаем базу бюджета — она копируется отдельным файлом */
+  let budgetText = null;
+  try {
+    const bres = await fetch(API_BUDGET, { cache: 'no-store' });
+    if (bres.ok) {
+      const b = await bres.json();
+      if (b && (b.initial || Array.isArray(b.transactions))) budgetText = JSON.stringify(b, null, 2);
+    }
+  } catch (e) { console.warn('не удалось прочитать базу бюджета для копии', e); }
+  /* в db.json копии бюджета быть не должно — он живёт в budget.json */
+  if (budgetText !== null && dbJson && dbJson.state) delete dbJson.state.budget;
+  const text = JSON.stringify(dbJson, null, 2);
   const fh = await dir.getFileHandle('db.json', { create: true });
   const w = await fh.createWritable();
   await w.write(text);
   await w.close();
+  if (budgetText !== null) {
+    const bfh = await dir.getFileHandle('budget.json', { create: true });
+    const bw = await bfh.createWritable();
+    await bw.write(budgetText);
+    await bw.close();
+  }
   const photos = await writeBackupPhotos(dir);
-  return { photos };
+  return { photos, budget: budgetText !== null };
 }
 
 /* обновление копии — с дебаунсом, чтобы серия изменений дала одну запись */
 const syncBackupToFolder = debounce(async () => {
   if (!backupDir || backupBroken) return;
   try {
-    const { photos } = await writeFullBackup(backupDir);
-    setBackupStatus(backupStatusText(photos ? `db.json + ${photos} фото` : 'db.json'));
+    await writeFullBackup(backupDir);
+    setBackupStatus(backupStatusText());
   } catch (e) {
     backupBroken = true;
     setBackupStatus(`⚠️ Автокопия в папку «${backupDirName}» не работает (${e && e.message ? e.message : e}). Выберите папку заново`, 'err');
@@ -1539,15 +2086,16 @@ async function saveCopyToFolder() {
 
   if (dir) {
     try {
-      const { photos } = await writeFullBackup(dir);
+      const { photos, budget } = await writeFullBackup(dir);
       /* запоминаем папку и включаем автообновление копии */
       backupDir = dir;
       backupDirName = dir.name;
       backupBroken = false;
       try { await idbPutConfig(BACKUP_DIR_KEY, { dir, name: dir.name }); }
       catch (e) { console.warn('не удалось запомнить папку для автокопии', e); }
-      setBackupStatus(backupStatusText(photos ? `db.json + ${photos} фото` : 'db.json'));
-      toast(`Копия сохранена: db.json${photos ? ` + ${photos} фото из Assets` : ''}. Теперь всё будет обновляться автоматически`, 'ok');
+      const label = 'db.json' + (budget ? ' + budget.json' : '') + (photos ? ` + ${photos} фото` : '');
+      setBackupStatus(backupStatusText());
+      toast(`Копия сохранена: ${label}. Теперь всё будет обновляться автоматически`, 'ok');
       return;
     } catch (e) {
       console.warn('не удалось записать в папку', e);
@@ -1555,36 +2103,46 @@ async function saveCopyToFolder() {
     }
   }
 
-  /* фолбэк: обычное скачивание db.json */
-  let text;
+  /* фолбэк: обычное скачивание файлов — db.json (вишлист) и отдельный budget.json */
+  const downloadJson = (name, obj) => {
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
   try {
     const res = await fetch(API_DB, { cache: 'no-store' });
-    text = JSON.stringify(await res.json(), null, 2);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const dbJson = await res.json();
+    if (dbJson && dbJson.state) delete dbJson.state.budget;
+    downloadJson('db.json', dbJson);
   } catch (e) {
     toast('Не удалось прочитать базу: ' + e.message, 'err');
     return;
   }
-  const blob = new Blob([text], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'db.json';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-  toast('Копия скачана файлом', 'ok');
+  try {
+    const bres = await fetch(API_BUDGET, { cache: 'no-store' });
+    if (bres.ok) downloadJson('budget.json', await bres.json());
+  } catch (e) { console.warn('не удалось скачать budget.json', e); }
+  toast('Копии скачаны файлами: db.json и budget.json', 'ok');
 }
 
 /* ---------------- резервные копии ---------------- */
 async function exportBackup() {
   try {
     const assets = ASSETS;
+    const budget = getBudget();
     const payload = {
       app: 'wishlist',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
-      config: { state, skipped: getSkipped() },
+      config: { state: dbStateSnapshot(), skipped: getSkipped() },
+      budget: { initial: budget.initial, transactions: budget.transactions, investments: budget.investments, cardBanks: budget.cardBanks, year: budget.year },
       assets,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1611,14 +2169,24 @@ async function importBackup(file) {
     if (!cfgState && !Array.isArray(data.assets)) {
       throw new Error('это не копия базы Wishlist');
     }
+    /* бюджет: новый формат (отдельное поле) или старый (внутри state) */
+    let budgetData = data.budget || null;
+    let cleanState = cfgState;
+    if (cleanState && cleanState.budget != null) {
+      if (!budgetData) budgetData = cleanState.budget;
+      cleanState = Object.assign({}, cleanState);
+      delete cleanState.budget;
+    }
     if (!confirm('Заменить все текущие данные копии? Отменить будет нельзя.')) return;
     await apiPut(API_DB, {
-      state: cfgState,
+      state: cleanState,
       skipped: cfgSkipped || [],
       assets: data.assets || [],
     });
+    if (budgetData) await apiPut(API_BUDGET, budgetData);
     ASSETS = data.assets || [];
-    if (cfgState) state = Object.assign(defaultState(), cfgState);
+    if (cleanState) state = Object.assign(defaultState(), cleanState);
+    if (budgetData) state.budget = budgetData;
     toast('Копия восстановлена. Перезагружаю…', 'ok');
     setTimeout(() => location.reload(), 700);
   } catch (e) {
@@ -1728,6 +2296,41 @@ function bindStaticEvents() {
     railSearchQuery = e.target.value.trim().toLowerCase();
     renderRails();
   });
+
+  /* форма транзакций бюджета */
+  const btMethod=$('#btMethod');
+  if(btMethod) btMethod.innerHTML=BUDGET_METHODS.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  const btCategory=$('#btCategory');
+  if(btCategory) btCategory.innerHTML='<option value="" disabled selected>Выберите…</option>'+BUDGET_CATEGORIES.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  const btDate=$('#btDate');
+  if(btDate && !btDate.value){ const d=new Date(); btDate.value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+  const btForm=$('#budgetForm');
+  if(btForm) btForm.addEventListener('submit', e => { e.preventDefault(); addBudgetTransaction(); });
+
+  /* меню выбора года (рядом с заголовком «Бюджет») */
+  const yearSel=$('#budgetYearSel');
+  if(yearSel) yearSel.addEventListener('change',()=>{ const y=parseInt(yearSel.value,10); if(y){ getBudget().year=y; saveBudget(); renderBudgetPage(); } });
+
+  /* вкладка «Инвестиции»: «Бюджет» — возврат к транзакциям, табы, операции, позиции */
+  const bhBtn=$('#budgetHomeBtn'); if(bhBtn) bhBtn.addEventListener('click',()=>setBudgetTab('main'));
+  $$('.budget-tab[data-tab]').forEach(b=>b.addEventListener('click',()=>setBudgetTab(b.getAttribute('data-tab'))));
+  const bioDate=$('#bioDate');
+  if(bioDate&&!bioDate.value){ const d=new Date(); bioDate.value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+  const bioForm=$('#bioForm'); if(bioForm) bioForm.addEventListener('submit',e=>{e.preventDefault(); addBudgetOperation();});
+  const bpForm=$('#bposForm'); if(bpForm) bpForm.addEventListener('submit',e=>{e.preventDefault(); addBudgetPosition();});
+  const bpKind=$('#bpKind');
+  if(bpKind) bpKind.addEventListener('change',()=>{ const fw=$('#bpFaceWrap'); if(fw) fw.classList.toggle('hidden', bpKind.value!=='bond'); const sb=$('#bpSuggest'); if(sb) sb.classList.add('hidden'); });
+  const bpSec=$('#bpSec'); if(bpSec) bpSec.addEventListener('input', bpOnInput);
+  const posRefresh=$('#posRefresh');
+  if(posRefresh) posRefresh.addEventListener('click',()=>{ ensureMoexPrices().then(()=>{ renderBudgetInv(); updateBudgetSummary(); }); toast('Цены обновлены','ok'); });
+
+  /* редактирование начальных остатков (вкладки аккаунтов и «Инвестиции»), через форму подтверждения */
+  $$('[data-initedit]').forEach(btn=>btn.addEventListener('click',()=>openInitialEditModal(INIT_EDIT_FIELDS[btn.getAttribute('data-initedit')]||[])));
+
+  /* карты по банкам */
+  const bankAddForm=$('#bankAddForm');
+  if(bankAddForm) bankAddForm.addEventListener('submit',e=>{e.preventDefault(); addBank();});
+  renderBankOptions();
 
   $('#savePendingBtn').addEventListener('click', () => savePendingUploads('expense'));
   $('#savePendingBtnIn').addEventListener('click', () => savePendingUploads('income'));

@@ -7,6 +7,11 @@ COPY css ./css
 COPY js ./js
 COPY Assets ./Assets
 
+# Корневой сертификат Минцифры («Russian Trusted Root CA», PEM): без него TLS-соединение
+# контейнера к iss.moex.com (МосБиржа) рвётся с CERTIFICATE_VERIFY_FAILED
+COPY certs/*.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+
 # внутри контейнера сервер обязан слушать 0.0.0.0; база данных — в томе /data
 ENV HOST=0.0.0.0 PORT=8000 DATA_DIR=/data
 
