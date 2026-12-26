@@ -19,6 +19,7 @@ const MIN_YEAR = 2027;
 const fmtMoney = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n)) + ' ₽';
 const fmtUnit = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(n);
 const fmtRate = n => new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(n);
+const fmtRub2 = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(n) + ' ₽';
 const fmtPlain = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 }).format(Math.round(n));
 
 function parseNum(str) {
@@ -92,12 +93,13 @@ let state = defaultState();
    localStorage остаётся зеркальной копией; при первом запуске старые браузерные
    данные мигрируют на сервер. */
 const API_DB = 'api/db', API_STATE = 'api/state', API_ASSETS = 'api/assets', API_BUDGET = 'api/budget';
-const API_MOEX_SEC = 'api/moex/sec', API_MOEX_SEARCH = 'api/moex/search', API_MOEX_FX = 'api/moex/fx';
+const API_MOEX_SEC = 'api/moex/sec', API_MOEX_SEARCH = 'api/moex/search', API_MOEX_FX = 'api/moex/fx', API_CRYPTO = 'api/crypto/prices';
 let serverOnline = true;
 
 /* Цены МосБиржи/ЦБ (через серверный прокси; хранятся только в памяти сессии) */
 let moexPrices = {};   /* secid -> {secid,name,kind,last,prevprice,facevalue} */
 let moexFx = {};       /* код валюты -> {value,nominal,prev} (ЦБ РФ) */
+let cryptoPrices = {}; /* coingecko id -> цена в ₽ */
 let budgetTab = 'main';
 
 async function apiPut(url, obj) {
@@ -133,7 +135,7 @@ function saveBudget() {
   try { localStorage.setItem(LS_STATE, JSON.stringify(state)); }
   catch (e) { console.warn('localStorage mirror failed', e); }
   const b = getBudget();
-  apiPut(API_BUDGET, { initial: b.initial, transactions: b.transactions, investments: b.investments, cardBanks: b.cardBanks, year: b.year });
+  apiPut(API_BUDGET, { initial: b.initial, transactions: b.transactions, investments: b.investments, cardBanks: b.cardBanks, cashDenoms: b.cashDenoms, otherAssets: b.otherAssets, year: b.year });
 }
 async function loadBudgetFromServer() {
   try {
@@ -1362,6 +1364,37 @@ const BUDGET_SEED = { cards:53496.08, cash:7680, deposits:109148.6, invDeposited
 const BUDGET_METHODS = ['Карта','Наличные','Вклад','Брокер','Кредитная карта','Карта-вклад','Вклад-карта','Карта-нал','Нал-карта','Карта-брокер','Карта-кредитка','Вклад-брокер'];
 /* Категории — только из списка (взяты из вашей таблицы), вводить свою нельзя */
 const BUDGET_CATEGORIES = ['Продукты','ЖКХ','Интернет','Рестораны','Транспорт','Путешествие','Подписки','Зарплата','Вклад'];
+/* Номиналы наличных: купюры и монеты (количество хранится в budget.json → cashDenoms) */
+const CASH_DENOMS = [
+  { key:'5000', label:'5000 ₽', value:5000, group:'bill' },
+  { key:'2000', label:'2000 ₽', value:2000, group:'bill' },
+  { key:'1000', label:'1000 ₽', value:1000, group:'bill' },
+  { key:'500',  label:'500 ₽',  value:500,  group:'bill' },
+  { key:'200',  label:'200 ₽',  value:200,  group:'bill' },
+  { key:'100',  label:'100 ₽',  value:100,  group:'bill' },
+  { key:'50',   label:'50 ₽',   value:50,   group:'bill' },
+  { key:'10',   label:'10 ₽',   value:10,   group:'coin' },
+  { key:'5',    label:'5 ₽',    value:5,    group:'coin' },
+  { key:'2',    label:'2 ₽',    value:2,    group:'coin' },
+  { key:'1',    label:'1 ₽',    value:1,    group:'coin' },
+  { key:'0.5',  label:'50 коп', value:0.5,  group:'coin' },
+  { key:'0.1',  label:'10 коп', value:0.1,  group:'coin' },
+  { key:'0.05', label:'5 коп',  value:0.05, group:'coin' },
+  { key:'0.01', label:'1 коп',  value:0.01, group:'coin' },
+];
+/* «Прочее»: крипта (CoinGecko), валюты (ЦБ), золото (PAXG = 1 унция = 31.1035 г) */
+const OTHER_COINS = [
+  { symbol:'BTC', id:'bitcoin', label:'Bitcoin (BTC)' },
+  { symbol:'ETH', id:'ethereum', label:'Ethereum (ETH)' },
+  { symbol:'USDT', id:'tether', label:'Tether (USDT)' },
+  { symbol:'BNB', id:'binancecoin', label:'BNB' },
+  { symbol:'SOL', id:'solana', label:'Solana (SOL)' },
+  { symbol:'XRP', id:'ripple', label:'XRP' },
+  { symbol:'TON', id:'the-open-network', label:'Toncoin (TON)' },
+  { symbol:'DOGE', id:'dogecoin', label:'Dogecoin (DOGE)' },
+];
+const OTHER_CURRENCIES = ['USD','EUR','CNY','GBP','CHF','JPY','TRY','AED','KZT','UZS'];
+const GOLD_G_PER_OZ = 31.1035;
 /* Знак суммы для расчёта балансов: перевод (Средство «X-Y» или тип «перевод») — положительная величина;
    иначе тип «доход» → плюс, «трата» → минус. */
 function effAmount(t){ const a=Math.abs(+t.amount||0), m=t.method||''; if(m.indexOf('-')!==-1||t.type==='перевод')return a; return t.type==='доход'?a:-a; }
@@ -1371,6 +1404,10 @@ function getBudget() {
   Object.keys(BUDGET_SEED).forEach(k => { if (state.budget.initial[k] == null) state.budget.initial[k] = BUDGET_SEED[k]; });
   if (!Array.isArray(state.budget.transactions)) state.budget.transactions = [];
   if (!Array.isArray(state.budget.cardBanks)) state.budget.cardBanks = [];
+  if (!state.budget.cashDenoms || typeof state.budget.cashDenoms !== 'object') state.budget.cashDenoms = {};
+  if (!state.budget.otherAssets) state.budget.otherAssets = { positions:[] };
+  if (!Array.isArray(state.budget.otherAssets.positions)) state.budget.otherAssets.positions = [];
+  if (state.budget.otherAssets.startOfYear == null) state.budget.otherAssets.startOfYear = 0;
   if (!state.budget.investments) state.budget.investments = { positions:[], operations:[] };
   if (!Array.isArray(state.budget.investments.positions)) state.budget.investments.positions = [];
   if (!Array.isArray(state.budget.investments.operations)) state.budget.investments.operations = [];
@@ -1437,9 +1474,12 @@ function renderBudgetPage(){
   renderBudgetAccounts();
   renderBankOptions();
   renderBudgetInv();
+  renderOtherAssets();
   const inv=getBudget().investments;
   const needPrices=inv.positions.some(p=>p.kind!=='currency'? !moexPrices[p.secid] : !Object.keys(moexFx).length);
   if(needPrices) ensureMoexPrices().then(()=>{ updateBudgetSummary(); renderBudgetInv(); });
+  const oth=getBudget().otherAssets.positions;
+  if(oth.some(p=>otherUnitPrice(p)==null)) ensureOtherPrices().then(()=>{ renderOtherAssets(); });
 }
 function updateBudgetSummary(){
   const b=getBudget(), init=b.initial, limit=init.creditLimit!=null?init.creditLimit:300000;
@@ -1469,11 +1509,25 @@ function renderBudgetAccounts(){
   const end=computeBudget().end, init=getBudget().initial;
   const limit=init.creditLimit!=null?+init.creditLimit:300000;
   const set=(id,v)=>{const el=$('#'+id); if(el)el.textContent=v;};
+  const st=budgetStartOfYear(budgetYear());
+  const setDelta=(id,endVal,startVal)=>{
+    const el=$('#'+id); if(!el) return;
+    const diff=endVal-startVal;
+    if(Math.abs(diff)<0.5){ el.textContent='без изменений'; el.className='acct-delta flat'; return; }
+    const pct=startVal!==0?(diff/Math.abs(startVal)*100):null;
+    const sign=diff>0?'+':'−';
+    el.textContent=(diff>0?'↑ ':'↓ ')+sign+fmtMoney(Math.abs(diff))+(pct!=null?' ('+sign+fmtUnit(Math.abs(pct))+'%)':'');
+    el.className='acct-delta '+(diff>0?'up':'down');
+  };
   set('accCardsBal',fmtMoney(end.cards)); set('accCardsInit',fmtMoney(+init.cards||0));
+  setDelta('accCardsDelta', end.cards, st.cards);
   set('accCashBal',fmtMoney(end.cash)); set('accCashInit',fmtMoney(+init.cash||0));
+  setDelta('accCashDelta', end.cash, st.cash);
   set('accDepBal',fmtMoney(end.deposits)); set('accDepInit',fmtMoney(+init.deposits||0));
+  setDelta('accDepDelta', end.deposits, st.deposits);
   set('accCreditBal',fmtMoney(end.creditCard)); set('accCreditLimit',fmtMoney(limit)); set('accCreditDebt',fmtMoney(limit-end.creditCard)); set('accCreditInit',fmtMoney(+init.creditCard||0));
   renderCardBanks();
+  renderCashDenoms(end.cash);
 }
 /* Детализация «Карт» по банкам: начальный остаток задаётся вручную (через подтверждение),
    «сейчас» считается автоматически из транзакций с этим банком (те же формулы, что и для итога) */
@@ -1574,6 +1628,148 @@ function editBankInitial(name){
     ov.remove();
     if(nv===old) return;
     confirmChangesModal([{ label:name, from:old, to:nv }], cs=>{ bank.initial=cs[0].to; }, 'Начальный остаток обновлён');
+  };
+  ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
+}
+/* Детализация наличных: сколько каких купюр и монет лежит.
+   Количество меняется вручную и сохраняется через форму подтверждения. */
+function renderCashDenoms(cashEnd){
+  const tbody=$('#cashDenomRows'); if(!tbody) return;
+  const cd=getBudget().cashDenoms;
+  let html='', totalCount=0, totalSum=0, lastGroup=null;
+  CASH_DENOMS.forEach(d=>{
+    if(d.group!==lastGroup){
+      html+=`<tr class="cash-group-row"><td colspan="3">${d.group==='bill'?'Купюры':'Монеты'}</td></tr>`;
+      lastGroup=d.group;
+    }
+    const qty=+(cd[d.key]||0);
+    const sum=qty*d.value;
+    totalCount+=qty; totalSum+=sum;
+    html+=`<tr>
+      <td>${esc(d.label)}</td>
+      <td><input type="text" class="cash-qty" id="cd-${d.key}" inputmode="numeric" autocomplete="off" value="${qty>0?qty:''}" placeholder="0" data-val="${d.value}"></td>
+      <td class="cash-row-sum">${fmtRub2(sum)}</td>
+    </tr>`;
+  });
+  tbody.innerHTML=html;
+  tbody.querySelectorAll('.cash-qty').forEach(inp=>{
+    inp.addEventListener('input',()=>{
+      const q=Math.round(parseNum(inp.value));
+      const cell=inp.parentElement.nextElementSibling;
+      if(cell) cell.textContent=fmtRub2(q*(+inp.getAttribute('data-val')));
+    });
+  });
+  const cc=$('#cashDenomCount'), ct=$('#cashDenomTotal');
+  if(cc) cc.textContent=String(totalCount);
+  if(ct) ct.textContent=fmtRub2(totalSum);
+  const note=$('#cashSumNote');
+  if(note){
+    const ok=Math.abs(totalSum-(+cashEnd||0))<0.01;
+    note.textContent='Сумма по купюрам и монетам: '+fmtRub2(totalSum)+' · баланс наличных: '+fmtRub2(+cashEnd||0)+(ok?'':' — не совпадает, сверьте количество');
+    note.className='cash-sum-note'+(ok?'':' warn');
+  }
+}
+function saveCashDenoms(){
+  const cd=getBudget().cashDenoms, changes=[];
+  CASH_DENOMS.forEach(d=>{
+    const inp=$('#cd-'+d.key); if(!inp) return;
+    const nv=Math.round(parseNum(inp.value));
+    const old=+(cd[d.key]||0);
+    if(nv!==old) changes.push({ key:d.key, label:d.label, from:old, to:nv });
+  });
+  if(!changes.length){ toast('Изменений нет','ok'); return; }
+  confirmChangesModal(changes, cs=>{ cs.forEach(c=>{ cd[c.key]=c.to; }); }, 'Количество купюр и монет обновлено');
+}
+/* ---------- «Прочее»: крипта (CoinGecko), валюты (ЦБ), золото (PAXG → ₽/грамм) ---------- */
+function otherUnitPrice(p){
+  if(p.kind==='crypto'){ const c=OTHER_COINS.find(x=>x.symbol===p.symbol); const cid=c?c.id:null; return (cid&&cryptoPrices[cid]!=null)?cryptoPrices[cid]:null; }
+  if(p.kind==='currency'){ const f=moexFx[p.symbol]; return (f&&f.value)?f.value/(f.nominal||1):null; }
+  if(p.kind==='gold'){ const g=cryptoPrices['pax-gold']; return g!=null?g/GOLD_G_PER_OZ:null; }
+  return null;
+}
+function otherValue(p){ const up=otherUnitPrice(p); return up!=null? p.qty*up : 0; }
+function otherTotal(){ return getBudget().otherAssets.positions.reduce((s,p)=>s+otherValue(p),0); }
+async function ensureOtherPrices(){
+  const pos=getBudget().otherAssets.positions, jobs=[];
+  const cids=[...new Set(pos.filter(p=>p.kind==='crypto').map(p=>{ const c=OTHER_COINS.find(x=>x.symbol===p.symbol); return c?c.id:null; }).filter(Boolean))];
+  if(pos.some(p=>p.kind==='gold')) cids.push('pax-gold');
+  if(cids.length) jobs.push(fetch(API_CRYPTO+'?ids='+encodeURIComponent([...new Set(cids)].join(',')),{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{ if(j&&!j.error) Object.assign(cryptoPrices,j); }).catch(()=>{}));
+  if(pos.some(p=>p.kind==='currency') && !Object.keys(moexFx).length) jobs.push(fetch(API_MOEX_FX,{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{ if(j&&!j.error) moexFx=j; }).catch(()=>{}));
+  await Promise.all(jobs);
+}
+function addOtherPosition(){
+  const kind=$('#opKind')?$('#opKind').value:'crypto';
+  let symbol, label;
+  if(kind==='crypto'){ const c=OTHER_COINS.find(x=>x.symbol===($('#opCoin')?$('#opCoin').value:'')); if(!c){ toast('Выберите монету','err'); return; } symbol=c.symbol; label=c.label; }
+  else if(kind==='currency'){ symbol=$('#opCur')?$('#opCur').value:''; if(!symbol){ toast('Выберите валюту','err'); return; } label=symbol; }
+  else { symbol='XAU'; label='Золото (граммы)'; }
+  const qty=parseFloat(String($('#opQty')?$('#opQty').value:'').replace(',','.'));
+  if(!qty||isNaN(qty)||qty<=0){ toast('Укажите количество','err'); return; }
+  const pos=getBudget().otherAssets.positions;
+  if(pos.some(p=>p.kind===kind&&p.symbol===symbol)){ toast('Такая позиция уже есть','err'); return; }
+  pos.push({ id:uid(), kind, symbol, label, qty, addedAt:Date.now() });
+  saveBudget();
+  if($('#opQty'))$('#opQty').value='';
+  renderBudgetPage();
+  ensureOtherPrices().then(()=>{ renderBudgetPage(); });
+  toast('Позиция добавлена','ok');
+}
+function deleteOtherPosition(id){
+  const b=getBudget();
+  b.otherAssets.positions=b.otherAssets.positions.filter(p=>p.id!==id);
+  saveBudget();
+  renderBudgetPage();
+}
+function renderOtherAssets(){
+  const wrap=$('#otherRows'); if(!wrap) return;
+  const pos=getBudget().otherAssets.positions;
+  const groupLabel={ crypto:'Крипта', currency:'Валюта', gold:'Золото' };
+  const order=['crypto','currency','gold'];
+  let html='', lastKind=null, total=0;
+  pos.slice().sort((a,b)=>order.indexOf(a.kind)-order.indexOf(b.kind)).forEach(p=>{
+    if(p.kind!==lastKind){ html+=`<tr class="other-group-row"><td colspan="5">${groupLabel[p.kind]||p.kind}</td></tr>`; lastKind=p.kind; }
+    const up=otherUnitPrice(p);
+    const val=otherValue(p); total+=val;
+    const qtyStr=fmtUnit(p.qty)+(p.kind==='gold'?' г':'');
+    const priceStr=up!=null?(fmtRub2(up)+(p.kind==='gold'?'/г':'')):'—';
+    html+=`<tr>
+      <td>${esc(p.label||p.symbol)}</td>
+      <td>${qtyStr}</td>
+      <td style="text-align:right">${priceStr}</td>
+      <td style="text-align:right">${fmtMoney(val)}</td>
+      <td><button type="button" class="icon-btn" data-opdel="${esc(p.id||'')}" title="Удалить">✕</button></td>
+    </tr>`;
+  });
+  wrap.innerHTML = html || '<tr><td colspan="5" class="muted" style="text-align:center;padding:14px">Позиций нет — добавьте выше</td></tr>';
+  wrap.querySelectorAll('[data-opdel]').forEach(btn=>btn.addEventListener('click',()=>deleteOtherPosition(btn.getAttribute('data-opdel'))));
+  const st=$('#otherStartTotal'); if(st) st.textContent=fmtMoney(+getBudget().otherAssets.startOfYear||0);
+  const tot=$('#otherTotal'); if(tot) tot.textContent=fmtMoney(total);
+}
+function editOtherStart(){
+  const b=getBudget().otherAssets;
+  const ov=document.createElement('div');
+  ov.className='modal-overlay';
+  ov.innerHTML=`
+    <div class="modal-box">
+      <h3>Прочее на начало года</h3>
+      <label class="init-edit-label">Сумма, ₽<input type="text" id="osInput" inputmode="decimal" autocomplete="off" value="${b.startOfYear!=null?b.startOfYear:0}"></label>
+      <div class="modal-actions">
+        <button class="btn" id="osCancel">Отмена</button>
+        <button class="btn btn-primary" id="osOk">Сохранить</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  const inp=$('#osInput',ov);
+  liveMoneyFormat(inp);
+  inp.addEventListener('input',()=>liveMoneyFormat(inp));
+  inp.addEventListener('keydown',e=>{ if(e.key==='Enter') $('#osOk',ov).click(); });
+  inp.focus(); inp.select();
+  $('#osCancel',ov).onclick=()=>ov.remove();
+  $('#osOk',ov).onclick=()=>{
+    const nv=parseNum(inp.value), old=+b.startOfYear||0;
+    ov.remove();
+    if(nv===old) return;
+    confirmChangesModal([{ label:'Прочее на начало года', from:old, to:nv }], cs=>{ getBudget().otherAssets.startOfYear=cs[0].to; }, 'Сумма «Прочее на начало года» обновлена');
   };
   ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
 }
@@ -1723,11 +1919,15 @@ function setBudgetTab(t){
   const sm=$('#budgetStickyMain'), si=$('#budgetStickyInv');
   if(sm) sm.classList.toggle('hidden', t!=='main');
   if(si) si.classList.toggle('hidden', t!=='inv');
-  [['#budgetMainView','main'],['#budgetCardsView','cards'],['#budgetCashView','cash'],['#budgetDepositsView','deposits'],['#budgetCreditView','credit'],['#budgetInvView','inv']]
+  [['#budgetMainView','main'],['#budgetCardsView','cards'],['#budgetCashView','cash'],['#budgetDepositsView','deposits'],['#budgetCreditView','credit'],['#budgetInvView','inv'],['#budgetOtherView','other']]
     .forEach(([sel,key])=>{ const el=$(sel); if(el) el.classList.toggle('hidden', t!==key); });
   if(t==='inv'){
     renderBudgetInv();
     ensureMoexPrices().then(()=>{ renderBudgetInv(); updateBudgetSummary(); });
+  }
+  if(t==='other'){
+    renderOtherAssets();
+    ensureOtherPrices().then(()=>{ renderOtherAssets(); });
   }
 }
 /* поиск бумаги по тикеру/названию (МосБиржа): подсказки под полем ввода */
@@ -2142,7 +2342,7 @@ async function exportBackup() {
       version: 2,
       exportedAt: new Date().toISOString(),
       config: { state: dbStateSnapshot(), skipped: getSkipped() },
-      budget: { initial: budget.initial, transactions: budget.transactions, investments: budget.investments, cardBanks: budget.cardBanks, year: budget.year },
+      budget: { initial: budget.initial, transactions: budget.transactions, investments: budget.investments, cardBanks: budget.cardBanks, cashDenoms: budget.cashDenoms, otherAssets: budget.otherAssets, year: budget.year },
       assets,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -2331,6 +2531,30 @@ function bindStaticEvents() {
   const bankAddForm=$('#bankAddForm');
   if(bankAddForm) bankAddForm.addEventListener('submit',e=>{e.preventDefault(); addBank();});
   renderBankOptions();
+
+  /* детализация наличных: купюры и монеты (сохранение через форму подтверждения) */
+  const cashSaveBtn=$('#cashDenomSave');
+  if(cashSaveBtn) cashSaveBtn.addEventListener('click', saveCashDenoms);
+
+  /* «Прочее»: крипта / валюта / золото */
+  const opCoinSel=$('#opCoin');
+  if(opCoinSel) opCoinSel.innerHTML=OTHER_COINS.map(c=>`<option value="${esc(c.symbol)}">${esc(c.label)}</option>`).join('');
+  const opCurSel=$('#opCur');
+  if(opCurSel) opCurSel.innerHTML=OTHER_CURRENCIES.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  const opKindSel=$('#opKind');
+  if(opKindSel) opKindSel.addEventListener('change',()=>{
+    const cw=$('#opCoinWrap'), uw=$('#opCurWrap');
+    if(cw) cw.classList.toggle('hidden', opKindSel.value!=='crypto');
+    if(uw) uw.classList.toggle('hidden', opKindSel.value!=='currency');
+  });
+  const otherAddForm=$('#otherAddForm');
+  if(otherAddForm) otherAddForm.addEventListener('submit',e=>{e.preventDefault(); addOtherPosition();});
+  const osEdit=$('#otherStartEdit');
+  if(osEdit) osEdit.addEventListener('click', editOtherStart);
+
+  /* экспорт всего бюджета в Excel (все вкладки — отдельные листы) */
+  const exBtn=$('#budgetExportBtn');
+  if(exBtn) exBtn.addEventListener('click',()=>{ const a=document.createElement('a'); a.href='api/export'; a.download='budget.xlsx'; document.body.appendChild(a); a.click(); a.remove(); toast('Экспорт в Excel запущен','ok'); });
 
   $('#savePendingBtn').addEventListener('click', () => savePendingUploads('expense'));
   $('#savePendingBtnIn').addEventListener('click', () => savePendingUploads('income'));

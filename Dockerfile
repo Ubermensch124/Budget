@@ -2,6 +2,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# openpyxl — генерация Excel-экспорта (/api/export)
+RUN pip install --no-cache-dir openpyxl
+
 COPY serve.py index.html ./
 COPY css ./css
 COPY js ./js

@@ -136,6 +136,11 @@ body {
 .bcard-delta.up { color: #b9f6ca; }
 .bcard-delta.down { color: #ffcdd2; }
 .bcard-delta.flat { color: rgba(255,255,255,.7); }
+/* изменение balances на обычных (неакцентных) карточках вкладков */
+.acct-delta { font-size: 11.5px; font-weight: 600; margin-top: 4px; color: var(--muted); }
+.acct-delta.up { color: var(--green); }
+.acct-delta.down { color: var(--red); }
+.acct-delta.flat { color: var(--muted); }
 
 /* липкая сводка: итоги всегда видны при прокрутке таблицы */
 .budget-sticky {
@@ -206,6 +211,24 @@ table.budget-table { min-width: 760px; }
 .bank-sum-note.warn { color: var(--red); }
 .bank-add-form { margin: 0 0 14px; }
 table.ledger tfoot td { font-weight: 700; border-top: 2px solid var(--line); }
+
+/* детализация наличных: купюры и монеты */
+.cash-denoms { margin-top: 22px; }
+.cash-denoms h3 { margin: 0 0 8px; font-size: 16px; }
+.cash-sum-note { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
+.cash-sum-note.warn { color: var(--red); }
+.cash-denoms th:nth-child(2), .cash-denoms th:nth-child(3),
+.cash-denoms td:nth-child(2), .cash-denoms td.cash-row-sum { text-align: right; }
+.cash-qty { font: inherit; font-size: 14px; width: 72px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; outline: none; text-align: right; }
+.cash-qty:focus { border-color: var(--accent); }
+.cash-row-sum { white-space: nowrap; }
+.cash-group-row td { background: #faf8f4; font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: .3px; color: var(--muted); }
+.cash-save-btn { margin-top: 12px; }
+
+/* «Прочее»: крипта / валюты / золото */
+.other-add-form { margin: 14px 0; }
+.other-group-row td { background: #faf8f4; font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: .3px; color: var(--muted); }
+.other-note { font-size: 12px; margin-top: 10px; }
 .budget-init-changes { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; }
 .budget-init-change { display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px; background: #faf8f4; border: 1px solid var(--line); border-radius: 9px; font-size: 14px; }
 .budget-init-change span:first-child { color: var(--muted); }

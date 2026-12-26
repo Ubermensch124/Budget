@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Wishlist — финансы и вишлист</title>
-<link rel="stylesheet" href="css/style.css?v=62">
+<link rel="stylesheet" href="css/style.css?v=65">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
 </head>
 <body>
@@ -200,11 +200,13 @@
       <select class="budget-year-select" id="budgetYearSel" title="Год бюджета"></select>
       <nav class="budget-tabs">
         <button type="button" class="budget-tab" data-tab="cards">Карты</button>
-        <button type="button" class="budget-tab" data-tab="cash">Наличные</button>
         <button type="button" class="budget-tab" data-tab="deposits">Вклады</button>
-        <button type="button" class="budget-tab" data-tab="credit">Кредитки</button>
         <button type="button" class="budget-tab" data-tab="inv">Инвестиции</button>
+        <button type="button" class="budget-tab" data-tab="cash">Наличные</button>
+        <button type="button" class="budget-tab" data-tab="credit">Кредитки</button>
+        <button type="button" class="budget-tab" data-tab="other">Прочее</button>
       </nav>
+      <button type="button" class="btn budget-export-btn" id="budgetExportBtn" title="Экспорт всех вкладок в Excel (значения, без формул)">📥 Экспорт в Excel</button>
     </div>
     <div class="budget-body" id="budgetBody">
       <div class="budget-sticky" id="budgetStickyMain">
@@ -251,8 +253,8 @@
       </div>
       <div id="budgetCardsView" class="hidden">
         <div class="acct-grid">
-          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCardsBal">—</div></div>
           <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCardsInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="cards">Изменить</button></div>
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCardsBal">—</div><div class="acct-delta" id="accCardsDelta"></div></div>
         </div>
         <div class="bank-breakdown">
           <h3>Детализация по банкам</h3>
@@ -273,22 +275,34 @@
       </div>
       <div id="budgetCashView" class="hidden">
         <div class="acct-grid">
-          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCashBal">—</div></div>
           <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCashInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="cash">Изменить</button></div>
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCashBal">—</div><div class="acct-delta" id="accCashDelta"></div></div>
+        </div>
+        <div class="cash-denoms">
+          <h3>Купюры и монеты</h3>
+          <div class="cash-sum-note" id="cashSumNote"></div>
+          <div class="table-wrap budget-table-wrap">
+            <table class="ledger budget-table">
+              <thead><tr><th>Номинал</th><th>Количество</th><th>Сумма</th></tr></thead>
+              <tbody id="cashDenomRows"></tbody>
+              <tfoot><tr><td>Итого</td><td id="cashDenomCount">—</td><td id="cashDenomTotal">—</td></tr></tfoot>
+            </table>
+          </div>
+          <button type="button" class="btn btn-primary cash-save-btn" id="cashDenomSave">Сохранить количество</button>
         </div>
       </div>
       <div id="budgetDepositsView" class="hidden">
         <div class="acct-grid">
-          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accDepBal">—</div></div>
           <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accDepInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="deposits">Изменить</button></div>
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accDepBal">—</div><div class="acct-delta" id="accDepDelta"></div></div>
         </div>
       </div>
       <div id="budgetCreditView" class="hidden">
         <div class="acct-grid">
-          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCreditBal">—</div></div>
+          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCreditInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="credit">Изменить</button></div>
           <div class="bcard"><div class="bcard-label">Кредитный лимит</div><div class="bcard-value" id="accCreditLimit">—</div></div>
           <div class="bcard"><div class="bcard-label">Долг</div><div class="bcard-value" id="accCreditDebt">—</div></div>
-          <div class="bcard"><div class="bcard-label">Начальный остаток на начало года</div><div class="bcard-value" id="accCreditInit">—</div><button type="button" class="btn acct-edit-btn" data-initedit="credit">Изменить</button></div>
+          <div class="bcard"><div class="bcard-label">Баланс на конец года</div><div class="bcard-value" id="accCreditBal">—</div></div>
         </div>
       </div>
       <div id="budgetInvView" class="hidden">
@@ -352,6 +366,32 @@
           </aside>
         </div>
       </div>
+      <div id="budgetOtherView" class="hidden">
+        <div class="acct-grid">
+          <div class="bcard"><div class="bcard-label">Прочее на начало года</div><div class="bcard-value" id="otherStartTotal">—</div><button type="button" class="btn acct-edit-btn" id="otherStartEdit">Изменить</button></div>
+          <div class="bcard bcard-total"><div class="bcard-label">Прочее на конец года</div><div class="bcard-value" id="otherTotal">—</div></div>
+        </div>
+        <form class="budget-form other-add-form" id="otherAddForm" autocomplete="off" onsubmit="return false">
+          <label class="budget-field"><span>Тип</span>
+            <select id="opKind">
+              <option value="crypto">Крипта</option>
+              <option value="currency">Валюта</option>
+              <option value="gold">Золото</option>
+            </select>
+          </label>
+          <label class="budget-field" id="opCoinWrap"><span>Монета</span><select id="opCoin"></select></label>
+          <label class="budget-field hidden" id="opCurWrap"><span>Валюта</span><select id="opCur"></select></label>
+          <label class="budget-field"><span>Количество</span><input type="text" id="opQty" placeholder="0.00" inputmode="decimal"></label>
+          <button type="submit" class="btn btn-primary budget-add">Добавить</button>
+        </form>
+        <div class="table-wrap budget-table-wrap">
+          <table class="ledger budget-table">
+            <thead><tr><th>Актив</th><th>Количество</th><th>Цена, ₽</th><th>Стоимость</th><th class="budget-col-del"></th></tr></thead>
+            <tbody id="otherRows"></tbody>
+          </table>
+        </div>
+        <div class="other-note muted">Цены: крипта и золото (PAXG) — CoinGecko, валюты — ЦБ РФ. Позиции «Прочего» не входят в итог «Всего».</div>
+      </div>
     </div>
   </section>
 
@@ -368,6 +408,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=65"></script>
+<script src="js/app.js?v=70"></script>
 </body>
 </html>
