@@ -93,13 +93,15 @@ let state = defaultState();
    localStorage остаётся зеркальной копией; при первом запуске старые браузерные
    данные мигрируют на сервер. */
 const API_DB = 'api/db', API_STATE = 'api/state', API_ASSETS = 'api/assets', API_BUDGET = 'api/budget';
-const API_MOEX_SEC = 'api/moex/sec', API_MOEX_SEARCH = 'api/moex/search', API_MOEX_FX = 'api/moex/fx', API_CRYPTO = 'api/crypto/prices';
+const API_MOEX_SEC = 'api/moex/sec', API_MOEX_SEARCH = 'api/moex/search', API_MOEX_FX = 'api/moex/fx', API_CRYPTO = 'api/crypto/prices', API_OTHER_HIST = 'api/other/hist', API_INV_HIST = 'api/inv/hist';
 let serverOnline = true;
 
 /* Цены МосБиржи/ЦБ (через серверный прокси; хранятся только в памяти сессии) */
 let moexPrices = {};   /* secid -> {secid,name,kind,last,prevprice,facevalue} */
 let moexFx = {};       /* код валюты -> {value,nominal,prev} (ЦБ РФ) */
 let cryptoPrices = {}; /* coingecko id -> цена в ₽ */
+let otherHist = { year:null, crypto:{}, currency:{}, gold:null }; /* цены на 1 января выбранного года */
+let invHist = { year:null, sec:{}, currency:{} }; /* цены МосБиржи/ЦБ на 1 января выбранного года (инвестиции) */
 let budgetTab = 'main';
 
 async function apiPut(url, obj) {
@@ -1478,8 +1480,12 @@ function renderBudgetPage(){
   const inv=getBudget().investments;
   const needPrices=inv.positions.some(p=>p.kind!=='currency'? !moexPrices[p.secid] : !Object.keys(moexFx).length);
   if(needPrices) ensureMoexPrices().then(()=>{ updateBudgetSummary(); renderBudgetInv(); });
+  if(inv.positions.length) ensureInvHist(budgetYear()).then(()=>{ updateBudgetSummary(); renderBudgetInv(); });
   const oth=getBudget().otherAssets.positions;
-  if(oth.some(p=>otherUnitPrice(p)==null)) ensureOtherPrices().then(()=>{ renderOtherAssets(); });
+  if(oth.some(p=>p.kind!=='frozen')){
+    if(oth.some(p=>p.kind!=='frozen'&&otherUnitPrice(p)==null)) ensureOtherPrices().then(()=>{ renderOtherAssets(); });
+    ensureOtherHist(budgetYear()).then(()=>{ renderOtherAssets(); });
+  }
 }
 function updateBudgetSummary(){
   const b=getBudget(), init=b.initial, limit=init.creditLimit!=null?init.creditLimit:300000;
@@ -1489,7 +1495,7 @@ function updateBudgetSummary(){
   const money=(id,v)=>{const el=$('#'+id); if(el)el.textContent=fmtMoney(v);};
   money('bTotal',d.total);
   money('bCards',end.cards); money('bDeposits',end.deposits); money('bInvNow',invN);
-  money('bInvYearStart',+init.invDeposited||0); money('bInvCur',invN);
+  money('bInvYearStart', getBudget().investments.positions.length ? investmentsBeginTotal() : (+init.invDeposited||0)); money('bInvCur',invN);
   /* мелкая строка под «Всего»: на сколько рублей и процентов изменился баланс с начала выбранного года */
   const st=budgetStartOfYear(budgetYear());
   const baseTotal=budgetDerived(st.cards,st.cash,st.deposits,st.invNow,st.invDeposited,st.creditCard,limit).total;
@@ -1682,12 +1688,24 @@ function saveCashDenoms(){
 }
 /* ---------- «Прочее»: крипта (CoinGecko), валюты (ЦБ), золото (PAXG → ₽/грамм) ---------- */
 function otherUnitPrice(p){
+  if(p.kind==='frozen') return null;
   if(p.kind==='crypto'){ const c=OTHER_COINS.find(x=>x.symbol===p.symbol); const cid=c?c.id:null; return (cid&&cryptoPrices[cid]!=null)?cryptoPrices[cid]:null; }
   if(p.kind==='currency'){ const f=moexFx[p.symbol]; return (f&&f.value)?f.value/(f.nominal||1):null; }
   if(p.kind==='gold'){ const g=cryptoPrices['pax-gold']; return g!=null?g/GOLD_G_PER_OZ:null; }
   return null;
 }
-function otherValue(p){ const up=otherUnitPrice(p); return up!=null? p.qty*up : 0; }
+function otherValue(p){ if(p.kind==='frozen') return +p.value||0; const up=otherUnitPrice(p); return up!=null? p.qty*up : 0; }
+/* стоимость на начало года: историческая цена на 1 января выбранного года × количество;
+   если истории нет (будущий год / новая монета) — фолбэк на текущую цену. Замороженные — ручной ввод. */
+function otherBeginPrice(p){
+  if(p.kind==='frozen') return null;
+  const histOk=otherHist.year===budgetYear();
+  if(p.kind==='crypto'){ const c=OTHER_COINS.find(x=>x.symbol===p.symbol); const cid=c?c.id:null; if(histOk&&cid&&otherHist.crypto[cid]!=null) return otherHist.crypto[cid]; return otherUnitPrice(p); }
+  if(p.kind==='currency'){ if(histOk&&otherHist.currency[p.symbol]!=null) return otherHist.currency[p.symbol]; return otherUnitPrice(p); }
+  if(p.kind==='gold'){ if(histOk&&otherHist.gold!=null) return otherHist.gold; return otherUnitPrice(p); }
+  return null;
+}
+function otherBeginValue(p){ if(p.kind==='frozen') return +p.initial||0; const bp=otherBeginPrice(p); return bp!=null? p.qty*bp : 0; }
 function otherTotal(){ return getBudget().otherAssets.positions.reduce((s,p)=>s+otherValue(p),0); }
 async function ensureOtherPrices(){
   const pos=getBudget().otherAssets.positions, jobs=[];
@@ -1697,19 +1715,37 @@ async function ensureOtherPrices(){
   if(pos.some(p=>p.kind==='currency') && !Object.keys(moexFx).length) jobs.push(fetch(API_MOEX_FX,{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{ if(j&&!j.error) moexFx=j; }).catch(()=>{}));
   await Promise.all(jobs);
 }
+async function ensureOtherHist(year){
+  if(otherHist.year===year) return;
+  const pos=getBudget().otherAssets.positions;
+  const cids=[...new Set(pos.filter(p=>p.kind==='crypto').map(p=>{ const c=OTHER_COINS.find(x=>x.symbol===p.symbol); return c?c.id:null; }).filter(Boolean))];
+  const fxs=[...new Set(pos.filter(p=>p.kind==='currency').map(p=>p.symbol).filter(Boolean))];
+  const gold=pos.some(p=>p.kind==='gold');
+  if(!cids.length&&!fxs.length&&!gold) return;
+  const q='year='+encodeURIComponent(year)+(cids.length?'&crypto='+encodeURIComponent(cids.join(',')):'')+(fxs.length?'&fx='+encodeURIComponent(fxs.join(',')):'')+(gold?'&gold=1':'');
+  try{
+    const res=await fetch(API_OTHER_HIST+'?'+q,{cache:'no-store'});
+    if(res.ok){ const j=await res.json(); if(j&&j.year===year) otherHist={ year, crypto:j.crypto||{}, currency:j.currency||{}, gold:(j.gold!=null?j.gold:null) }; }
+  }catch(e){}
+}
 function addOtherPosition(){
   const kind=$('#opKind')?$('#opKind').value:'crypto';
   let symbol, label;
   if(kind==='crypto'){ const c=OTHER_COINS.find(x=>x.symbol===($('#opCoin')?$('#opCoin').value:'')); if(!c){ toast('Выберите монету','err'); return; } symbol=c.symbol; label=c.label; }
   else if(kind==='currency'){ symbol=$('#opCur')?$('#opCur').value:''; if(!symbol){ toast('Выберите валюту','err'); return; } label=symbol; }
+  else if(kind==='frozen'){ label=($('#opName')?$('#opName').value:'').trim(); if(!label){ toast('Укажите название актива','err'); return; } symbol='FROZEN'; }
   else { symbol='XAU'; label='Золото (граммы)'; }
-  const qty=parseFloat(String($('#opQty')?$('#opQty').value:'').replace(',','.'));
-  if(!qty||isNaN(qty)||qty<=0){ toast('Укажите количество','err'); return; }
-  const pos=getBudget().otherAssets.positions;
-  if(pos.some(p=>p.kind===kind&&p.symbol===symbol)){ toast('Такая позиция уже есть','err'); return; }
-  pos.push({ id:uid(), kind, symbol, label, qty, addedAt:Date.now() });
+  const qtyRaw=parseFloat(String($('#opQty')?$('#opQty').value:'').replace(',','.'));
+  const qty=isNaN(qtyRaw)?0:qtyRaw;
+  if(kind!=='frozen' && (!qty||qty<=0)){ toast('Укажите количество','err'); return; }
+  const initial=parseFloat(String($('#opInitial')?$('#opInitial').value:'').replace(',','.'));
+  const list=getBudget().otherAssets.positions;
+  if(list.some(p=>p.kind===kind&&(kind==='frozen'?p.label===label:p.symbol===symbol))){ toast('Такая позиция уже есть','err'); return; }
+  const pos={ id:uid(), kind, symbol, label, qty, initial:(!isNaN(initial)&&initial>0)?initial:0, addedAt:Date.now() };
+  if(kind==='frozen'){ const v=parseFloat(String($('#opValue')?$('#opValue').value:'').replace(',','.')); pos.value=(!isNaN(v)&&v>0)?v:0; }
+  list.push(pos);
   saveBudget();
-  if($('#opQty'))$('#opQty').value='';
+  ['#opQty','#opInitial','#opValue','#opName'].forEach(s=>{ if($(s))$(s).value=''; });
   renderBudgetPage();
   ensureOtherPrices().then(()=>{ renderBudgetPage(); });
   toast('Позиция добавлена','ok');
@@ -1723,53 +1759,57 @@ function deleteOtherPosition(id){
 function renderOtherAssets(){
   const wrap=$('#otherRows'); if(!wrap) return;
   const pos=getBudget().otherAssets.positions;
-  const groupLabel={ crypto:'Крипта', currency:'Валюта', gold:'Золото' };
-  const order=['crypto','currency','gold'];
-  let html='', lastKind=null, total=0;
-  pos.slice().sort((a,b)=>order.indexOf(a.kind)-order.indexOf(b.kind)).forEach(p=>{
-    if(p.kind!==lastKind){ html+=`<tr class="other-group-row"><td colspan="5">${groupLabel[p.kind]||p.kind}</td></tr>`; lastKind=p.kind; }
-    const up=otherUnitPrice(p);
-    const val=otherValue(p); total+=val;
-    const qtyStr=fmtUnit(p.qty)+(p.kind==='gold'?' г':'');
-    const priceStr=up!=null?(fmtRub2(up)+(p.kind==='gold'?'/г':'')):'—';
-    html+=`<tr>
-      <td>${esc(p.label||p.symbol)}</td>
-      <td>${qtyStr}</td>
-      <td style="text-align:right">${priceStr}</td>
-      <td style="text-align:right">${fmtMoney(val)}</td>
+  const kindLabel={ crypto:'крипта', currency:'валюта', gold:'золото', frozen:'заморожен' };
+  let sumInit=0, sumCur=0;
+  const rows=pos.map(p=>{
+    const init=otherBeginValue(p), cur=otherValue(p);
+    sumInit+=init; sumCur+=cur;
+    const qtyStr=p.qty?(p.kind==='gold'?fmtUnit(p.qty)+' г':(p.kind==='currency'?fmtUnit(p.qty)+' '+p.symbol:fmtUnit(p.qty))):'';
+    const editBtn=p.kind==='frozen'?` <button type="button" class="icon-btn" data-opedit="${esc(p.id||'')}" title="Изменить стоимости">✎</button>`:'';
+    return `<tr>
+      <td><div class="pos-name">${esc(p.label||p.symbol)}</div><div class="pos-meta">${esc(kindLabel[p.kind]||p.kind)}${qtyStr?' · '+esc(qtyStr):''}</div></td>
+      <td style="text-align:right">${fmtMoney(init)}${editBtn}</td>
+      <td style="text-align:right">${fmtMoney(cur)}</td>
       <td><button type="button" class="icon-btn" data-opdel="${esc(p.id||'')}" title="Удалить">✕</button></td>
     </tr>`;
   });
-  wrap.innerHTML = html || '<tr><td colspan="5" class="muted" style="text-align:center;padding:14px">Позиций нет — добавьте выше</td></tr>';
+  wrap.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="4" class="muted" style="text-align:center;padding:14px">Позиций нет — добавьте выше</td></tr>';
+  wrap.querySelectorAll('[data-opedit]').forEach(btn=>btn.addEventListener('click',()=>editOtherPosition(btn.getAttribute('data-opedit'))));
   wrap.querySelectorAll('[data-opdel]').forEach(btn=>btn.addEventListener('click',()=>deleteOtherPosition(btn.getAttribute('data-opdel'))));
-  const st=$('#otherStartTotal'); if(st) st.textContent=fmtMoney(+getBudget().otherAssets.startOfYear||0);
-  const tot=$('#otherTotal'); if(tot) tot.textContent=fmtMoney(total);
+  const ti=$('#otherTotInit'), tc=$('#otherTotCur');
+  if(ti) ti.textContent=fmtMoney(sumInit);
+  if(tc) tc.textContent=fmtMoney(sumCur);
+  const st=$('#otherStartTotal'); if(st) st.textContent=fmtMoney(sumInit);
+  const tot=$('#otherTotal'); if(tot) tot.textContent=fmtMoney(sumCur);
 }
-function editOtherStart(){
-  const b=getBudget().otherAssets;
+function editOtherPosition(id){
+  const p=getBudget().otherAssets.positions.find(x=>x.id===id); if(!p) return;
+  const frozen=p.kind==='frozen';
   const ov=document.createElement('div');
   ov.className='modal-overlay';
   ov.innerHTML=`
     <div class="modal-box">
-      <h3>Прочее на начало года</h3>
-      <label class="init-edit-label">Сумма, ₽<input type="text" id="osInput" inputmode="decimal" autocomplete="off" value="${b.startOfYear!=null?b.startOfYear:0}"></label>
+      <h3>${esc(p.label||p.symbol)}</h3>
+      <label class="init-edit-label">Начало года, ₽<input type="text" id="opEInit" inputmode="decimal" autocomplete="off" value="${+p.initial||0}"></label>
+      ${frozen?`<label class="init-edit-label">Текущая стоимость, ₽<input type="text" id="opEValue" inputmode="decimal" autocomplete="off" value="${+p.value||0}"></label>`:''}
       <div class="modal-actions">
-        <button class="btn" id="osCancel">Отмена</button>
-        <button class="btn btn-primary" id="osOk">Сохранить</button>
+        <button class="btn" id="opECancel">Отмена</button>
+        <button class="btn btn-primary" id="opEOk">Сохранить</button>
       </div>
     </div>`;
   document.body.appendChild(ov);
-  const inp=$('#osInput',ov);
-  liveMoneyFormat(inp);
-  inp.addEventListener('input',()=>liveMoneyFormat(inp));
-  inp.addEventListener('keydown',e=>{ if(e.key==='Enter') $('#osOk',ov).click(); });
-  inp.focus(); inp.select();
-  $('#osCancel',ov).onclick=()=>ov.remove();
-  $('#osOk',ov).onclick=()=>{
-    const nv=parseNum(inp.value), old=+b.startOfYear||0;
+  const inputs=frozen?[$('#opEInit',ov),$('#opEValue',ov)]:[$('#opEInit',ov)];
+  inputs.forEach(inp=>{ if(!inp) return; liveMoneyFormat(inp); inp.addEventListener('input',()=>liveMoneyFormat(inp)); inp.addEventListener('keydown',e=>{ if(e.key==='Enter') $('#opEOk',ov).click(); }); });
+  if(inputs[0]){ inputs[0].focus(); inputs[0].select(); }
+  $('#opECancel',ov).onclick=()=>ov.remove();
+  $('#opEOk',ov).onclick=()=>{
+    const changes=[];
+    const ni=parseNum($('#opEInit',ov).value), oi=+p.initial||0;
+    if(ni!==oi) changes.push({ label:(p.label||p.symbol)+' — начало года', from:oi, to:ni, apply:()=>{ p.initial=ni; } });
+    if(frozen){ const nv=parseNum($('#opEValue',ov).value), oldv=+p.value||0; if(nv!==oldv) changes.push({ label:(p.label||p.symbol)+' — текущая стоимость', from:oldv, to:nv, apply:()=>{ p.value=nv; } }); }
     ov.remove();
-    if(nv===old) return;
-    confirmChangesModal([{ label:'Прочее на начало года', from:old, to:nv }], cs=>{ getBudget().otherAssets.startOfYear=cs[0].to; }, 'Сумма «Прочее на начало года» обновлена');
+    if(!changes.length) return;
+    confirmChangesModal(changes, cs=>{ cs.forEach(c=>c.apply()); }, 'Позиция обновлена');
   };
   ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
 }
@@ -1814,10 +1854,13 @@ function renderBudgetInv(){
       const priceStr = up==null ? 'цена —' : (p.kind==='currency' ? fmtRate(up)+' ₽/ед' : fmtUnit(up)+' ₽');
       const kindLabel = p.kind==='stock'?'акция':(p.kind==='bond'?'облигация':'валюта');
       const qtyStr = p.kind==='currency' ? fmtUnit(p.qty) : fmtUnit(p.qty)+' шт';
+      const cur=posValue(p), beg=invBeginValue(p), delta=cur-beg;
+      const deltaStr = Math.abs(delta)<0.5 ? '' : ' <span class="'+(delta>0?'b-pos':'b-neg')+'">'+(delta>0?'↑ +':'↓ −')+fmtMoney(Math.abs(delta))+'</span>';
       return `<div class="pos-item">
         <div><div class="pos-name">${esc(p.name||p.secid)} <span class="muted">(${esc(p.secid)})</span></div>
-        <div class="pos-meta">${kindLabel} · ${qtyStr} · ${priceStr}${p.kind==='bond'?' · номинал '+fmtMoney(p.facevalue||1000):''}</div></div>
-        <div class="pos-val">${fmtMoney(posValue(p))}<div><button class="icon-btn" data-pdel="${esc(p.id||'')}" title="Удалить">✕</button></div></div>
+        <div class="pos-meta">${kindLabel} · ${qtyStr} · ${priceStr}${p.kind==='bond'?' · номинал '+fmtMoney(p.facevalue||1000):''}</div>
+        <div class="pos-meta">на 1 января: ${fmtMoney(beg)}${deltaStr}</div></div>
+        <div class="pos-val">${fmtMoney(cur)}<div><button class="icon-btn" data-pdel="${esc(p.id||'')}" title="Удалить">✕</button></div></div>
       </div>`;
     }).join('') : '<div class="rail-empty">Пока нет позиций — добавьте акцию, облигацию или валюту в форме выше.</div>';
     pl.querySelectorAll('[data-pdel]').forEach(btn=>btn.addEventListener('click',()=>deletePosition(btn.getAttribute('data-pdel'))));
@@ -1860,6 +1903,34 @@ function posValue(p){
 }
 function investmentsTotal(){ return getBudget().investments.positions.reduce((s,p)=>s+posValue(p),0); }
 function invNowLive(){ const b=getBudget(); return b.investments.positions.length?investmentsTotal():(+b.initial.invNow||0); }
+/* стоимость позиций на 1 января выбранного года: историческая цена × количество (фолбэк — текущая цена) */
+function invBeginPrice(p){
+  const histOk=invHist.year===budgetYear();
+  if(p.kind==='currency'){ if(histOk&&invHist.currency[p.secid]!=null) return invHist.currency[p.secid]; return posUnitPrice(p); }
+  if(histOk&&invHist.sec[p.secid]!=null) return invHist.sec[p.secid];
+  return posUnitPrice(p);
+}
+function invBeginValue(p){
+  const bp=invBeginPrice(p);
+  if(bp!=null){
+    if(p.kind==='bond'){ const fv=+p.facevalue||1000; return p.qty*bp/100*fv; }
+    return p.qty*bp;
+  }
+  return (p.cost!=null)?p.qty*p.cost:0;
+}
+function investmentsBeginTotal(){ return getBudget().investments.positions.reduce((s,p)=>s+invBeginValue(p),0); }
+async function ensureInvHist(year){
+  if(invHist.year===year) return;
+  const pos=getBudget().investments.positions;
+  const secids=[...new Set(pos.filter(p=>p.kind!=='currency').map(p=>p.secid).filter(Boolean))];
+  const fxs=[...new Set(pos.filter(p=>p.kind==='currency').map(p=>p.secid).filter(Boolean))];
+  if(!secids.length&&!fxs.length) return;
+  const q='year='+encodeURIComponent(year)+(secids.length?'&sec='+encodeURIComponent(secids.join(',')):'')+(fxs.length?'&fx='+encodeURIComponent(fxs.join(',')):'');
+  try{
+    const res=await fetch(API_INV_HIST+'?'+q,{cache:'no-store'});
+    if(res.ok){ const j=await res.json(); if(j&&j.year===year) invHist={ year, sec:j.sec||{}, currency:j.currency||{} }; }
+  }catch(e){}
+}
 async function ensureMoexPrices(){
   const inv=getBudget().investments, jobs=[];
   const secids=[...new Set(inv.positions.filter(p=>p.kind!=='currency').map(p=>p.secid).filter(Boolean))];
@@ -1924,10 +1995,12 @@ function setBudgetTab(t){
   if(t==='inv'){
     renderBudgetInv();
     ensureMoexPrices().then(()=>{ renderBudgetInv(); updateBudgetSummary(); });
+    ensureInvHist(budgetYear()).then(()=>{ renderBudgetInv(); updateBudgetSummary(); });
   }
   if(t==='other'){
     renderOtherAssets();
     ensureOtherPrices().then(()=>{ renderOtherAssets(); });
+    ensureOtherHist(budgetYear()).then(()=>{ renderOtherAssets(); });
   }
 }
 /* поиск бумаги по тикеру/названию (МосБиржа): подсказки под полем ввода */
@@ -2543,14 +2616,16 @@ function bindStaticEvents() {
   if(opCurSel) opCurSel.innerHTML=OTHER_CURRENCIES.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
   const opKindSel=$('#opKind');
   if(opKindSel) opKindSel.addEventListener('change',()=>{
-    const cw=$('#opCoinWrap'), uw=$('#opCurWrap');
-    if(cw) cw.classList.toggle('hidden', opKindSel.value!=='crypto');
-    if(uw) uw.classList.toggle('hidden', opKindSel.value!=='currency');
+    const k=opKindSel.value;
+    const cw=$('#opCoinWrap'), uw=$('#opCurWrap'), nw=$('#opNameWrap'), vw=$('#opValueWrap'), iw=$('#opInitialWrap');
+    if(cw) cw.classList.toggle('hidden', k!=='crypto');
+    if(uw) uw.classList.toggle('hidden', k!=='currency');
+    if(nw) nw.classList.toggle('hidden', k!=='frozen');
+    if(vw) vw.classList.toggle('hidden', k!=='frozen');
+    if(iw) iw.classList.toggle('hidden', k!=='frozen');
   });
   const otherAddForm=$('#otherAddForm');
   if(otherAddForm) otherAddForm.addEventListener('submit',e=>{e.preventDefault(); addOtherPosition();});
-  const osEdit=$('#otherStartEdit');
-  if(osEdit) osEdit.addEventListener('click', editOtherStart);
 
   /* экспорт всего бюджета в Excel (все вкладки — отдельные листы) */
   const exBtn=$('#budgetExportBtn');

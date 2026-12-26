@@ -368,7 +368,7 @@
       </div>
       <div id="budgetOtherView" class="hidden">
         <div class="acct-grid">
-          <div class="bcard"><div class="bcard-label">Прочее на начало года</div><div class="bcard-value" id="otherStartTotal">—</div><button type="button" class="btn acct-edit-btn" id="otherStartEdit">Изменить</button></div>
+          <div class="bcard"><div class="bcard-label">Прочее на начало года</div><div class="bcard-value" id="otherStartTotal">—</div></div>
           <div class="bcard bcard-total"><div class="bcard-label">Прочее на конец года</div><div class="bcard-value" id="otherTotal">—</div></div>
         </div>
         <form class="budget-form other-add-form" id="otherAddForm" autocomplete="off" onsubmit="return false">
@@ -377,20 +377,25 @@
               <option value="crypto">Крипта</option>
               <option value="currency">Валюта</option>
               <option value="gold">Золото</option>
+              <option value="frozen">Замороженный актив</option>
             </select>
           </label>
           <label class="budget-field" id="opCoinWrap"><span>Монета</span><select id="opCoin"></select></label>
           <label class="budget-field hidden" id="opCurWrap"><span>Валюта</span><select id="opCur"></select></label>
+          <label class="budget-field hidden" id="opNameWrap"><span>Название</span><input type="text" id="opName" placeholder="Например: Apple" autocomplete="off"></label>
           <label class="budget-field"><span>Количество</span><input type="text" id="opQty" placeholder="0.00" inputmode="decimal"></label>
+          <label class="budget-field hidden" id="opInitialWrap"><span>Начало года, ₽</span><input type="text" id="opInitial" placeholder="0" inputmode="decimal"></label>
+          <label class="budget-field hidden" id="opValueWrap"><span>Текущая стоимость, ₽</span><input type="text" id="opValue" placeholder="0" inputmode="decimal"></label>
           <button type="submit" class="btn btn-primary budget-add">Добавить</button>
         </form>
         <div class="table-wrap budget-table-wrap">
           <table class="ledger budget-table">
-            <thead><tr><th>Актив</th><th>Количество</th><th>Цена, ₽</th><th>Стоимость</th><th class="budget-col-del"></th></tr></thead>
+            <thead><tr><th>Актив</th><th>Начало года, ₽</th><th>Сейчас, ₽</th><th class="budget-col-del"></th></tr></thead>
             <tbody id="otherRows"></tbody>
+            <tfoot><tr><td>Итого</td><td id="otherTotInit">—</td><td id="otherTotCur">—</td><td></td></tr></tfoot>
           </table>
         </div>
-        <div class="other-note muted">Цены: крипта и золото (PAXG) — CoinGecko, валюты — ЦБ РФ. Позиции «Прочего» не входят в итог «Всего».</div>
+        <div class="other-note muted">Цены: крипта и золото (PAXG) — CoinGecko, валюты — ЦБ РФ; замороженные активы — стоимость вводится вручную. Стоимость на начало года каждой позиции правится через ✎ (с подтверждением). Позиции «Прочего» не входят в итог «Всего».</div>
       </div>
     </div>
   </section>
@@ -408,6 +413,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=70"></script>
+<script src="js/app.js?v=73"></script>
 </body>
 </html>

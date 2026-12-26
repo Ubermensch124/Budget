@@ -13,6 +13,7 @@
 import http.server
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -188,6 +189,99 @@ def _crypto_prices(ids):
     return out
 
 
+# ---------- Исторические цены (на 1 января выбранного года) ----------
+HIST_CACHE = {}
+HIST_CACHE_TTL = 7 * 24 * 3600
+
+
+def _hist_crypto_price(cid, date_str):
+    """Историческая цена крипты/золота (PAXG) в ₽ на дату DD-MM-YYYY (CoinGecko history)."""
+    key = 'cg:%s:%s' % (cid, date_str)
+    now = time.time()
+    hit = HIST_CACHE.get(key)
+    if hit and now - hit[0] < HIST_CACHE_TTL:
+        return hit[1]
+    val = None
+    try:
+        url = 'https://api.coingecko.com/api/v3/coins/%s/history?date=%s' % (urllib.parse.quote(cid), urllib.parse.quote(date_str))
+        j = _http_json(url)
+        rub = (((j.get('market_data') or {}).get('current_price') or {}).get('rub'))
+        if rub is not None:
+            val = float(rub)
+    except Exception:
+        val = None
+    HIST_CACHE[key] = (now, val)
+    return val
+
+
+def _hist_cbr_rate(code, date_str):
+    """Официальный курс ЦБ на дату DD/MM/YYYY (XML_daily.asp; в праздник — курс предыдущего торгового дня)."""
+    key = 'cbr:%s:%s' % (code, date_str)
+    now = time.time()
+    hit = HIST_CACHE.get(key)
+    if hit and now - hit[0] < HIST_CACHE_TTL:
+        return hit[1]
+    val = None
+    try:
+        url = 'https://www.cbr.ru/scripts/XML_daily.asp?date_req=' + urllib.parse.quote(date_str)
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read().decode('windows-1251', 'replace')
+        for m in re.finditer(r'<Valute\b[^>]*>(.*?)</Valute>', raw, re.S):
+            block = m.group(1)
+            cm = re.search(r'<CharCode>\s*([A-Z]{3})\s*</CharCode>', block)
+            if cm and cm.group(1) == code:
+                nm = re.search(r'<Nominal>\s*([\d.,]+)\s*</Nominal>', block)
+                vm = re.search(r'<Value>\s*([\d.,]+)\s*</Value>', block)
+                if nm and vm:
+                    nominal = float(nm.group(1).replace(',', '.')) or 1
+                    val = float(vm.group(1).replace(',', '.')) / nominal
+                break
+    except Exception:
+        val = None
+    HIST_CACHE[key] = (now, val)
+    return val
+
+
+def _moex_hist_price(secid, year):
+    """Последняя цена закрытия декабря года (year-1) = цена на начало года `year` ( МосБиржа history)."""
+    secid = (secid or '').strip().upper()
+    if not secid:
+        return None
+    key = 'mh:%s:%d' % (secid, year)
+    now = time.time()
+    hit = HIST_CACHE.get(key)
+    if hit and now - hit[0] < HIST_CACHE_TTL:
+        return hit[1]
+    val = None
+    try:
+        date_from = '%d-12-01' % (year - 1)
+        date_till = '%d-01-10' % year
+        cutoff = '%d-12-31' % (year - 1)
+        for engine, market, board in (('stock', 'shares', 'TQBR'), ('stock', 'bonds', 'TQBR'), ('stock', 'bonds', 'TQOB')):
+            url = ('https://iss.moex.com/iss/history/engines/%s/markets/%s/boards/%s/securities/%s.json?from=%s&till=%s&iss.meta=off'
+                   % (engine, market, board, urllib.parse.quote(secid), date_from, date_till))
+            try:
+                j = _http_json(url)
+            except Exception:
+                continue
+            h = j.get('history') or {}
+            cols = h.get('columns') or []
+            data = h.get('data') or []
+            if 'CLOSE' not in cols or 'TRADEDATE' not in cols:
+                continue
+            ci = cols.index('CLOSE'); ti = cols.index('TRADEDATE')
+            for row in data:
+                if str(row[ti]) <= cutoff and row[ci] is not None:
+                    val = float(row[ci])
+            if val is not None:
+                break
+    except Exception:
+        val = None
+    HIST_CACHE[key] = (now, val)
+    return val
+
+
 # ---------- Экспорт бюджета в Excel (.xlsx, только значения, без формул) ----------
 EXPORT_SEED = {'cards': 53496.08, 'cash': 7680, 'deposits': 109148.6, 'invDeposited': 0, 'invNow': 0, 'creditCard': 248100, 'creditLimit': 300000}
 EXPORT_MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь']
@@ -200,7 +294,7 @@ CASH_DENOMS_EXPORT = [
 ]
 MONEY_FMT = '#,##0.00'
 INV_KIND_LABEL = {'stock': 'акция', 'bond': 'облигация', 'currency': 'валюта'}
-OTH_KIND_LABEL = {'crypto': 'крипта', 'currency': 'валюта', 'gold': 'золото'}
+OTH_KIND_LABEL = {'crypto': 'крипта', 'currency': 'валюта', 'gold': 'золото', 'frozen': 'заморожен'}
 
 
 def _export_year_of(date_s):
@@ -304,7 +398,7 @@ def _build_budget_xlsx():
 
     def inv_price(p):
         if p.get('kind') == 'currency':
-            f = fx.get(p.get('symbol'))
+            f = fx.get((p.get('secid') or '').upper())
             return (float(f.get('value')) / float(f.get('nominal') or 1)) if f and f.get('value') else None
         pr = prices.get((p.get('secid') or '').upper())
         return pr.get('last') if pr and pr.get('last') is not None else None
@@ -324,6 +418,37 @@ def _build_budget_xlsx():
     inv_now = sum(inv_value(p) for p in inv_pos) if inv_pos else float(init.get('invNow') or 0)
     total = cards + cash + dep - debt + (invD if inv_now == 0 else inv_now)
 
+    # исторические цены МосБиржи/ЦБ на 1 января выбранного года (для «начала года» позиций)
+    inv_hist_sec = {}
+    inv_hist_fx = {}
+    if 2000 <= year <= time.localtime().tm_year:
+        for p in inv_pos:
+            secid = (p.get('secid') or '').upper()
+            if not secid:
+                continue
+            if p.get('kind') == 'currency':
+                if secid not in inv_hist_fx:
+                    inv_hist_fx[secid] = _hist_cbr_rate(secid, '01/01/%d' % year)
+            else:
+                if secid not in inv_hist_sec:
+                    inv_hist_sec[secid] = _moex_hist_price(secid, year)
+
+    def inv_begin_price(p):
+        secid = (p.get('secid') or '').upper()
+        v = inv_hist_fx.get(secid) if p.get('kind') == 'currency' else inv_hist_sec.get(secid)
+        return v if v else inv_price(p)
+
+    def inv_begin_value(p):
+        bp = inv_begin_price(p)
+        if bp is not None:
+            if p.get('kind') == 'bond':
+                return float(p.get('qty') or 0) * bp / 100 * float(p.get('facevalue') or 1000)
+            return float(p.get('qty') or 0) * bp
+        cost = p.get('cost')
+        return float(cost) * float(p.get('qty') or 0) if cost is not None else 0
+
+    inv_begin_total = sum(inv_begin_value(p) for p in inv_pos) if inv_pos else float(init.get('invDeposited') or 0)
+
     def oth_price(p):
         kind = p.get('kind')
         if kind == 'crypto':
@@ -337,8 +462,53 @@ def _build_budget_xlsx():
         return None
 
     def oth_value(p):
+        if p.get('kind') == 'frozen':
+            return float(p.get('value') or 0)
         up = oth_price(p)
         return float(p.get('qty') or 0) * up if up is not None else 0
+
+    # исторические цены на 1 января выбранного года (для «начала года»); фолбэк — текущая цена
+    hist_crypto = {}
+    hist_fx = {}
+    hist_gold = None
+    if 2000 <= year <= time.localtime().tm_year:
+        dcg = '01-01-%d' % year
+        dcbr = '01/01/%d' % year
+        for p in oth_pos:
+            kd = p.get('kind')
+            if kd == 'crypto':
+                cid = CRYPTO_IDS.get((p.get('symbol') or '').upper())
+                if cid and cid not in hist_crypto:
+                    hist_crypto[cid] = _hist_crypto_price(cid, dcg)
+            elif kd == 'currency':
+                code = (p.get('symbol') or '').upper()
+                if code and code not in hist_fx:
+                    hist_fx[code] = _hist_cbr_rate(code, dcbr)
+        if any(p.get('kind') == 'gold' for p in oth_pos):
+            hist_gold = _hist_crypto_price('pax-gold', dcg)
+            if hist_gold:
+                hist_gold = hist_gold / 31.1035
+
+    def oth_begin_price(p):
+        kd = p.get('kind')
+        if kd == 'frozen':
+            return None
+        if kd == 'crypto':
+            cid = CRYPTO_IDS.get((p.get('symbol') or '').upper())
+            v = hist_crypto.get(cid) if cid else None
+            return v if v else oth_price(p)
+        if kd == 'currency':
+            v = hist_fx.get((p.get('symbol') or '').upper())
+            return v if v else oth_price(p)
+        if kd == 'gold':
+            return hist_gold if hist_gold else oth_price(p)
+        return None
+
+    def oth_begin_value(p):
+        if p.get('kind') == 'frozen':
+            return float(p.get('initial') or 0)
+        bp = oth_begin_price(p)
+        return float(p.get('qty') or 0) * bp if bp else 0
 
     title_font = Font(bold=True, size=14)
     wb = Workbook()
@@ -440,7 +610,7 @@ def _build_budget_xlsx():
     # --- Лист 5: Инвестиции (итоги + операции + позиции) ---
     ws = wb.create_sheet('Инвестиции')
     ws['A1'] = 'Инвестиции'; ws['A1'].font = title_font
-    ws['A2'] = 'Инвестиции на начало года:'; _money(ws, 2, 2, init.get('invDeposited'))
+    ws['A2'] = 'Инвестиции на начало года:'; _money(ws, 2, 2, inv_begin_total)
     ws['A3'] = 'Инвестиции сейчас (рыночная стоимость):'; _money(ws, 3, 2, inv_now)
     ws['A5'] = 'Операции на брокерских счетах'; ws['A5'].font = Font(bold=True)
     hdr = 6
@@ -458,24 +628,29 @@ def _build_budget_xlsx():
     ws.cell(row=r, column=1, value='Позиции').font = Font(bold=True)
     r += 1
     hdr2 = r
-    _headers(ws, hdr2, ['Актив', 'Тип', 'Количество', 'Цена, ₽', 'Стоимость'])
+    _headers(ws, hdr2, ['Актив', 'Тип', 'Количество', 'Начало года, ₽', 'Цена, ₽', 'Стоимость, ₽'])
     r += 1
     pos_total = 0.0
+    pos_begin_total = 0.0
     for p in inv_pos:
         up = inv_price(p)
         val = inv_value(p)
+        beg = inv_begin_value(p)
         pos_total += val
+        pos_begin_total += beg
         plabel = p.get('name') or ''
         ws.cell(row=r, column=1, value=('%s (%s)' % (plabel, p.get('secid'))) if plabel else (p.get('secid') or ''))
         ws.cell(row=r, column=2, value=INV_KIND_LABEL.get(p.get('kind'), p.get('kind') or ''))
         ws.cell(row=r, column=3, value=float(p.get('qty') or 0))
+        _money(ws, r, 4, beg)
         if up is not None:
-            c = ws.cell(row=r, column=4, value=round(up, 4)); c.number_format = '#,##0.####'
-        _money(ws, r, 5, val)
+            c = ws.cell(row=r, column=5, value=round(up, 4)); c.number_format = '#,##0.####'
+        _money(ws, r, 6, val)
         r += 1
     ws.cell(row=r, column=1, value='Итого').font = Font(bold=True)
-    _money(ws, r, 5, pos_total)
-    for col, w in (('A', 28), ('B', 12), ('C', 12), ('D', 14), ('E', 16)):
+    _money(ws, r, 4, pos_begin_total)
+    _money(ws, r, 6, pos_total)
+    for col, w in (('A', 28), ('B', 12), ('C', 12), ('D', 16), ('E', 14), ('F', 16)):
         ws.column_dimensions[col].width = w
 
     # --- Лист 6: Кредитки ---
@@ -490,25 +665,24 @@ def _build_budget_xlsx():
     # --- Лист 7: Прочее (итоги + позиции) ---
     ws = wb.create_sheet('Прочее')
     ws['A1'] = 'Прочее'; ws['A1'].font = title_font
-    ws['A2'] = 'Прочее на начало года:'; _money(ws, 2, 2, oth.get('startOfYear') or 0)
+    oth_start = sum(oth_begin_value(p) for p in oth_pos)
+    ws['A2'] = 'Прочее на начало года:'; _money(ws, 2, 2, oth_start)
     oth_total = sum(oth_value(p) for p in oth_pos)
-    ws['A3'] = 'Прочее на конец года (рыночная стоимость):'; _money(ws, 3, 2, oth_total)
+    ws['A3'] = 'Прочее на конец года:'; _money(ws, 3, 2, oth_total)
     hdr = 5
-    _headers(ws, hdr, ['Тип', 'Актив', 'Количество', 'Цена, ₽', 'Стоимость'])
+    _headers(ws, hdr, ['Тип', 'Актив', 'Начало года, ₽', 'Текущая стоимость, ₽'])
     r = hdr + 1
-    order = {'crypto': 0, 'currency': 1, 'gold': 2}
+    order = {'crypto': 0, 'currency': 1, 'gold': 2, 'frozen': 3}
     for p in sorted(oth_pos, key=lambda p: order.get(p.get('kind'), 9)):
-        up = oth_price(p)
         ws.cell(row=r, column=1, value=OTH_KIND_LABEL.get(p.get('kind'), p.get('kind') or ''))
         ws.cell(row=r, column=2, value=p.get('label') or p.get('symbol') or '')
-        ws.cell(row=r, column=3, value=float(p.get('qty') or 0))
-        if up is not None:
-            c = ws.cell(row=r, column=4, value=round(up, 4)); c.number_format = '#,##0.####'
-        _money(ws, r, 5, oth_value(p))
+        _money(ws, r, 3, oth_begin_value(p))
+        _money(ws, r, 4, oth_value(p))
         r += 1
     ws.cell(row=r, column=1, value='Итого').font = Font(bold=True)
-    _money(ws, r, 5, oth_total)
-    for col, w in (('A', 12), ('B', 24), ('C', 12), ('D', 14), ('E', 16)):
+    _money(ws, r, 3, oth_start)
+    _money(ws, r, 4, oth_total)
+    for col, w in (('A', 12), ('B', 24), ('C', 16), ('D', 20)):
         ws.column_dimensions[col].width = w
 
     buf = BytesIO()
@@ -569,6 +743,50 @@ class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
                 self._json(_crypto_prices((qs.get('ids') or [''])[0]))
             except Exception as e:
                 self._json({'error': str(e)}, 502)
+            return
+        if route == '/api/other/hist':
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                year = int((qs.get('year') or ['0'])[0] or 0)
+            except Exception:
+                year = 0
+            result = {'year': year, 'crypto': {}, 'currency': {}, 'gold': None}
+            cur_year = time.localtime().tm_year
+            if 2000 <= year <= cur_year:
+                dcg = '01-01-%d' % year
+                dcbr = '01/01/%d' % year
+                for cid in [x.strip() for x in (qs.get('crypto') or [''])[0].split(',') if x.strip()][:30]:
+                    v = _hist_crypto_price(cid, dcg)
+                    if v:
+                        result['crypto'][cid] = v
+                if (qs.get('gold') or ['0'])[0] == '1':
+                    v = _hist_crypto_price('pax-gold', dcg)
+                    if v:
+                        result['gold'] = v / 31.1035
+                for code in [x.strip() for x in (qs.get('fx') or [''])[0].split(',') if x.strip()][:30]:
+                    v = _hist_cbr_rate(code.upper(), dcbr)
+                    if v:
+                        result['currency'][code.upper()] = v
+            self._json(result)
+            return
+        if route == '/api/inv/hist':
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                year = int((qs.get('year') or ['0'])[0] or 0)
+            except Exception:
+                year = 0
+            result = {'year': year, 'sec': {}, 'currency': {}}
+            cur_year = time.localtime().tm_year
+            if 2000 <= year <= cur_year:
+                for secid in [x.strip().upper() for x in (qs.get('sec') or [''])[0].split(',') if x.strip()][:30]:
+                    v = _moex_hist_price(secid, year)
+                    if v:
+                        result['sec'][secid] = v
+                for code in [x.strip().upper() for x in (qs.get('fx') or [''])[0].split(',') if x.strip()][:30]:
+                    v = _hist_cbr_rate(code, '01/01/%d' % year)
+                    if v:
+                        result['currency'][code] = v
+            self._json(result)
             return
         if route == '/api/export':
             try:
