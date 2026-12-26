@@ -76,6 +76,8 @@ const LS_SKIPPED = 'wl.skipped.v1';
 function defaultState() {
   return {
     year: Math.max(MIN_YEAR, new Date().getFullYear()),
+    assetsYear: MIN_YEAR, // год на вкладке «Ассеты» — отдельный от главной
+    incomeYear: MIN_YEAR, // год на вкладке «Финансы» — отдельный от главной
     capitalStart: 245896,
     ratePercent: 12,
     years: {}, // { "2027": [ {incManual, inItems, expManual, expAssets}, x12 ] }
@@ -241,6 +243,7 @@ async function seedFromFolder() {
       src: 'Assets/' + encodeURIComponent(fileName),
       sourceName: fileName,
       addedAt: Date.now(),
+      year: getAssetsYear(),
     };
     ASSETS.push(asset);
     added++;
@@ -599,21 +602,24 @@ function renderRails() {
   [['#railInList', 'income'], ['#railOutList', 'expense']].forEach(([sel, kind]) => {
     const list = $(sel);
     if (!list) return;
-    const items = railAssetsOfKind(kind)
+    let items = railAssetsOfKind(kind)
       .slice()
-      .filter(railMatchesSearch)
-      /* сначала непотраченные, затем потраченные; внутри группы — от дешёвой к дорогой (без цены — в конце) */
-      .sort((x, y) => {
-        const used = (usageCount(x.id) > 0) - (usageCount(y.id) > 0);
-        if (used) return used;
-        const px = x.price ?? Number.MAX_SAFE_INTEGER;
-        const py = y.price ?? Number.MAX_SAFE_INTEGER;
-        return px - py;
-      });
+      .filter(railMatchesSearch);
+    /* и покупки, и доходы в боковой панели — за год главной страницы */
+    items = items.filter(a => assetYear(a) === state.year);
+    /* сначала непотраченные, затем потраченные; внутри группы — от дешёвой к дорогой (без цены — в конце) */
+    items.sort((x, y) => {
+      const used = (usageCount(x.id) > 0) - (usageCount(y.id) > 0);
+      if (used) return used;
+      const px = x.price ?? Number.MAX_SAFE_INTEGER;
+      const py = y.price ?? Number.MAX_SAFE_INTEGER;
+      return px - py;
+    });
     if (!items.length) {
-      list.innerHTML = railSearchQuery
-        ? `<div class="rail-empty">Ничего не найдено по запросу «${esc(railSearchQuery)}».</div>`
-        : `<div class="rail-empty">Нет фото.<br>Добавьте их на странице «${kind === 'income' ? 'Финансы' : 'Ассеты'}».</div>`;
+      const emptyMsg = railSearchQuery
+        ? `Ничего не найдено по запросу «${esc(railSearchQuery)}».`
+        : `Нет фото за ${state.year} год.<br>Добавьте их на странице «${kind === 'income' ? 'Финансы' : 'Ассеты'}».`;
+      list.innerHTML = `<div class="rail-empty">${emptyMsg}</div>`;
       return;
     }
     list.innerHTML = '';
@@ -877,15 +883,21 @@ function patchComputed() {
 function paintCapitalCards(rows) {
   const startYearCap = capitalAtStartOfYear(state.year);
   $('#capitalStartValue').textContent = fmtMoney(startYearCap);
-  $('#baseYearLabel').textContent = MIN_YEAR;
+  $('#baseYearLabel').textContent = state.year;
 
   const end = rows.length ? rows[rows.length - 1].end : startYearCap;
   $('#capitalEndValue').textContent = fmtMoney(end);
   const growth = end - startYearCap;
 
-  /* цель к концу года: заливка карточки светло-зелёным по проценту достижения */
+  /* цель к концу года: заливка карточки светло-зелёным по проценту достижения.
+     Отсчёт — от стартового капитала года: 0% на начало года, 100% при цели */
   const goal = yearGoal(state.year);
-  const pct = goal > 0 && end > 0 ? end / goal * 100 : 0;
+  const need = goal - startYearCap;
+  let pct = 0;
+  if (goal > 0) {
+    if (need > 0) pct = growth / need * 100;
+    else pct = end >= goal ? 100 : 0; /* цель не выше стартового капитала года */
+  }
   const fill = $('#goalFill');
   if (fill) {
     fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
@@ -905,7 +917,8 @@ function paintCapitalCards(rows) {
 
   const bi = $('#capitalBaseInput');
   bi.disabled = state.year !== MIN_YEAR; // базовый капитал задаётся только для корня цепочки
-  if (document.activeElement !== bi) bi.value = state.capitalStart ? fmtPlain(state.capitalStart) : '';
+  /* для 2027 — редактируемый базовый капитал; для других годов — капитал на начало года (= конец прошлого) */
+  if (document.activeElement !== bi) bi.value = startYearCap ? fmtPlain(startYearCap) : '';
   const ri = $('#rateInput');
   if (document.activeElement !== ri) ri.value = String(yearRate(state.year));
   const gi = $('#goalInput');
@@ -1016,6 +1029,7 @@ async function savePendingUploads(kind) {
       };
       const link = (p.link || '').trim();
       if (link) asset.link = link;
+      asset.year = tabYearOf(kind);
       ASSETS.push(asset);
       URL.revokeObjectURL(p.url);
       ok++;
@@ -1056,11 +1070,65 @@ function handleFiles(fileList, kind) {
 }
 
 /* ---------------- страницы управления ассетами ---------------- */
-/* суммарная стоимость фото-ассетов для заголовка блока */
+/* год на вкладке «Ассеты» — отдельный от главной страницы */
+const assetYear = a => a.year ?? MIN_YEAR;
+
+function getAssetsYear() {
+  return state.assetsYear ?? MIN_YEAR;
+}
+
+function setAssetsYear(y) {
+  state.assetsYear = y;
+  saveState();
+  renderAssetsYearUI();
+  renderPageByView();
+}
+
+function renderAssetsYearUI() {
+  const label = $('#assetsYearLabel');
+  if (label) label.textContent = getAssetsYear();
+  const prev = $('#assetsYearPrev');
+  if (prev) prev.disabled = getAssetsYear() <= MIN_YEAR;
+}
+
+/* год на вкладке «Финансы» — тоже отдельный от главной страницы */
+function getIncomeYear() {
+  return state.incomeYear ?? MIN_YEAR;
+}
+
+function setIncomeYear(y) {
+  state.incomeYear = y;
+  saveState();
+  renderIncomeYearUI();
+  renderPageByView();
+}
+
+function renderIncomeYearUI() {
+  const label = $('#incomeYearLabel');
+  if (label) label.textContent = getIncomeYear();
+  const prev = $('#incomeYearPrev');
+  if (prev) prev.disabled = getIncomeYear() <= MIN_YEAR;
+}
+
+/* год вкладки управления: «Ассеты» — assetsYear, «Финансы» — incomeYear */
+const tabYearOf = kind => kind === 'income' ? getIncomeYear() : getAssetsYear();
+
+/* список лет для выбора года у ассета: от MIN_YEAR с запасом вперёд */
+function assetYearOptionsHtml(current) {
+  let max = Math.max(MIN_YEAR, new Date().getFullYear(), current);
+  for (const a of ASSETS) max = Math.max(max, a.year ?? MIN_YEAR);
+  let html = '';
+  for (let y = MIN_YEAR; y <= max + 2; y++) {
+    html += `<option value="${y}"${y === current ? ' selected' : ''}>${y}</option>`;
+  }
+  return html;
+}
+
+/* суммарная стоимость фото-ассетов за выбранный год для заголовка блока */
 function refreshAssetsTotal() {
   const el = $('#assetsTotal');
   if (!el) return;
-  const items = photoAssetsOfKind('expense');
+  const items = photoAssetsOfKind('expense').filter(a => assetYear(a) === getAssetsYear());
   if (!items.length) { el.textContent = ''; return; }
   const total = items.reduce((s, a) => s + (a.price != null ? a.price : 0), 0);
   const noPrice = items.filter(a => a.price == null).length;
@@ -1071,12 +1139,17 @@ function renderSavedGrid(kind) {
   const grid = kind === 'income' ? $('#assetsGridIn') : $('#assetsGrid');
   const countEl = kind === 'income' ? $('#assetsCountIn') : $('#assetsCount');
   const emptyEl = kind === 'income' ? $('#assetsEmptyIn') : $('#assetsEmpty');
-  const items = photoAssetsOfKind(kind);
+  let items = photoAssetsOfKind(kind);
+  /* ассеты вкладки разделены по выбранному году этой вкладки */
+  items = items.filter(a => assetYear(a) === tabYearOf(kind));
   /* на вкладке «Ассеты» — от самой дорогой позиции к дешёвой (без цены — в конце) */
   if (kind === 'expense') items.sort((a, b) => (b.price ?? -1) - (a.price ?? -1));
 
   countEl.textContent = items.length ? `(${items.length})` : '';
   emptyEl.classList.toggle('hidden', items.length > 0);
+  if (!items.length) {
+    emptyEl.innerHTML = `Нет ассетов за ${tabYearOf(kind)} год. Загрузите фото выше или выберите другой год кнопками ‹ ›.`;
+  }
   refreshAssetsTotal();
   grid.innerHTML = '';
 
@@ -1099,6 +1172,7 @@ function renderSavedGrid(kind) {
             if (usageCount(a.id) > 0) return kind === 'income' ? 'Есть в доходах' : 'Есть в тратах';
             return a.price != null ? 'в таблицу не добавлено' : 'цена не указана';
           })()}</span>
+          <select class="a-year" title="Год ассета">${assetYearOptionsHtml(assetYear(a))}</select>
         </div>
       </div>`;
 
@@ -1134,6 +1208,14 @@ function renderSavedGrid(kind) {
         window.open(url, '_blank', 'noopener');
       });
     }
+    const yearSel = $('.a-year', card);
+    yearSel.addEventListener('change', () => {
+      a.year = parseInt(yearSel.value, 10);
+      scheduleAssetsSave();
+      renderRails();
+      renderPageByView();
+      toast(`Ассет перенесён в ${a.year} год`, 'ok');
+    });
 
     $('.a-del-img', card).addEventListener('click', async () => {
       if (!confirm(`Удалить «${a.name}» из списка? (В уже заполненных месяцах запись останется.)`)) return;
@@ -1155,7 +1237,9 @@ const emojiTagsOfKind = kind => ASSETS.filter(a => a.kind === kind && a.isEmoji)
 function renderEmojiGrid(kind) {
   const grid = kind === 'income' ? $('#emojiGridIn') : $('#emojiGrid');
   const countEl = kind === 'income' ? $('#emojiCountIn') : $('#emojiCount');
-  const items = emojiTagsOfKind(kind);
+  let items = emojiTagsOfKind(kind);
+  /* эмодзи-метки вкладки разделены по выбранному году этой вкладки */
+  items = items.filter(a => assetYear(a) === tabYearOf(kind));
   /* на вкладке «Ассеты» — от самой дорогой метки к дешёвой (без цены — в конце) */
   if (kind === 'expense') items.sort((a, b) => (b.price ?? -1) - (a.price ?? -1));
 
@@ -1215,6 +1299,8 @@ async function addEmojiTag(kind) {
     price: null,
     addedAt: Date.now(),
   };
+  /* метка привязывается к году выбранной вкладки */
+  a.year = tabYearOf(kind);
   ASSETS.push(a);
   scheduleAssetsSave();
   ASSETS.sort((x, y) => (y.addedAt || 0) - (x.addedAt || 0));
@@ -1223,6 +1309,8 @@ async function addEmojiTag(kind) {
 }
 
 function renderPageByView() {
+  renderAssetsYearUI();
+  renderIncomeYearUI();
   if (currentView === 'assets') { renderPending('expense'); renderSavedGrid('expense'); renderEmojiGrid('expense'); }
   if (currentView === 'income') { renderPending('income'); renderSavedGrid('income'); renderEmojiGrid('income'); }
 }
@@ -1596,6 +1684,22 @@ function bindStaticEvents() {
     state.year = Math.max(MIN_YEAR, new Date().getFullYear());
     stampCurrentYear(); renderYearLabel(); buildLedger();
   });
+
+  /* год на вкладке «Ассеты» — независимый от главной страницы */
+  $('#assetsYearPrev').addEventListener('click', () => {
+    if (getAssetsYear() <= MIN_YEAR) return;
+    setAssetsYear(getAssetsYear() - 1);
+  });
+  $('#assetsYearNext').addEventListener('click', () => setAssetsYear(getAssetsYear() + 1));
+  $('#assetsYearToday').addEventListener('click', () => setAssetsYear(Math.max(MIN_YEAR, new Date().getFullYear())));
+
+  /* год на вкладке «Финансы» — независимый от главной страницы */
+  $('#incomeYearPrev').addEventListener('click', () => {
+    if (getIncomeYear() <= MIN_YEAR) return;
+    setIncomeYear(getIncomeYear() - 1);
+  });
+  $('#incomeYearNext').addEventListener('click', () => setIncomeYear(getIncomeYear() + 1));
+  $('#incomeYearToday').addEventListener('click', () => setIncomeYear(Math.max(MIN_YEAR, new Date().getFullYear())));
 
   setupUploadZone('#uploadZone', '#fileInput', 'expense');
   setupUploadZone('#uploadZoneIn', '#fileInputIn', 'income');

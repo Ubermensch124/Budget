@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Wishlist — финансы и вишлист</title>
-<link rel="stylesheet" href="css/style.css?v=44">
+<link rel="stylesheet" href="css/style.css?v=45">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>">
 </head>
 <body>
@@ -96,6 +96,13 @@
       <p class="muted">Фотографии доходов — зарплата, переводы, бонусы. Их можно перетаскивать в столбец «Профит» на главной странице.</p>
     </div>
 
+    <div class="year-row">
+      <button class="year-btn" id="incomeYearPrev" title="Предыдущий год">‹</button>
+      <h2 class="year-label" id="incomeYearLabel">2027</h2>
+      <button class="year-btn" id="incomeYearNext" title="Следующий год">›</button>
+      <button class="year-today" id="incomeYearToday">Текущий год</button>
+    </div>
+
     <div class="upload-zone" id="uploadZoneIn">
       <input type="file" id="fileInputIn" accept="image/*" multiple hidden>
       <div class="upload-inner">
@@ -132,6 +139,13 @@
     <div class="assets-page-head">
       <h2>Ассеты</h2>
       <p class="muted">Фотографии предметов для вишлиста с указанием стоимости. Их можно перетаскивать в таблицу на странице «Финансы».</p>
+    </div>
+
+    <div class="year-row">
+      <button class="year-btn" id="assetsYearPrev" title="Предыдущий год">‹</button>
+      <h2 class="year-label" id="assetsYearLabel">2027</h2>
+      <button class="year-btn" id="assetsYearNext" title="Следующий год">›</button>
+      <button class="year-today" id="assetsYearToday">Текущий год</button>
     </div>
 
     <div class="upload-zone" id="uploadZone">
@@ -178,6 +192,6 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="js/app.js?v=47"></script>
+<script src="js/app.js?v=52"></script>
 </body>
 </html>
